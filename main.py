@@ -168,6 +168,9 @@ def init_components(settings, num_tweets=None, hours=None):
         url=settings.supabase_url,
         key=settings.supabase_key,
     )
+    # Authors are resolved through the x_users cache instead of X's billed
+    # user expansions.
+    twitter.user_store = db
 
     # Persist WARNING+ log records to Supabase `error_log` for monthly review.
     # Separate sink — console and file handlers are untouched.
@@ -610,6 +613,7 @@ async def run_test(settings) -> None:
         access_token=settings.twitter_access_token,
         access_secret=settings.twitter_access_secret,
         bearer_token=settings.twitter_bearer_token,
+        user_store=db,
     )
     tweets = twitter.fetch_timeline(max_results=5, hours=24)
     logger.info(f"Twitter client OK - fetched {len(tweets)} tweets")

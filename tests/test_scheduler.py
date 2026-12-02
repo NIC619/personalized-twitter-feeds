@@ -773,6 +773,17 @@ class TestExpandReplyParents:
         curator.twitter.fetch_tweets.side_effect = RuntimeError("rate limited")
         assert curator._expand_reply_parents([_reply("2", "bob", "1")], max_depth=5) == []
 
+    def test_fetch_failure_keeps_stored_parents(self, curator):
+        # Two replies: parent 1 is stored, parent 9 must come from X, which fails.
+        curator.db.get_items.return_value = {"1": _reply("1", "root", "0")}
+        curator.twitter.fetch_tweets.side_effect = RuntimeError("timeout")
+        parents = curator._expand_reply_parents(
+            [_reply("2", "bob", "1"), _reply("10", "amy", "9")], max_depth=5
+        )
+        assert [p["item_id"] for p in parents] == ["1"]
+        assert parents[0]["replied_by"] == ["bob"]
+        assert curator.db.get_items.call_count == 1  # stops walking after the failure
+
     def test_unavailable_parent_stops_chain(self, curator):
         curator.db.get_items.return_value = {}
         curator.twitter.fetch_tweets.return_value = []  # deleted / protected
