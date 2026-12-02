@@ -791,7 +791,9 @@ class TestAuthorCacheReviewFixes:
 
         out = twitter_client.fetch_user_tweets(["alice", "dan"])
 
-        assert [t["item_id"] for t in out] == ["2"]
+        # alice's retweet falls back to the retweet itself (original's author unresolved)
+        assert [(t["item_id"], t["author_username"]) for t in out] == [("1", "alice"), ("2", "dan")]
+        assert out[0]["retweeted_by"] is None
 
     def test_partial_lookup_failure_keeps_other_chunks(self, twitter_client, monkeypatch):
         monkeypatch.setattr("src.twitter_client.time.sleep", lambda s: None)
@@ -806,15 +808,30 @@ class TestAuthorCacheReviewFixes:
         users = twitter_client._resolve_users([str(i) for i in range(1, 151)])
         assert set(users) == {"1"}
 
-    def test_all_chunks_failing_raises(self, twitter_client, monkeypatch):
+    def test_lookup_failure_never_raises(self, twitter_client, monkeypatch):
         monkeypatch.setattr("src.twitter_client.time.sleep", lambda s: None)
         twitter_client.client.users.get_by_ids.side_effect = requests.exceptions.Timeout("slow")
-        with pytest.raises(requests.exceptions.Timeout):
-            twitter_client._resolve_users(["1"])
+        assert twitter_client._resolve_users(["1"]) == {}
+
+    def test_failed_quote_author_lookup_keeps_cached_main_post_and_pages(self, twitter_client, monkeypatch):
+        monkeypatch.setattr("src.twitter_client.time.sleep", lambda s: None)
+        twitter_client.user_store = FakeUserStore([_make_user("100", "alice", "Alice")])
+        page1 = _make_page(data=[_make_tweet(1, author_id="100")])
+        page2 = _make_page(
+            data=[_make_tweet(2, author_id="100", referenced_tweets=[{"type": "quoted", "id": "50"}])],
+            includes={"tweets": [_make_tweet(50, text="q", author_id="777")]},
+        )
+        twitter_client._fetch_timeline_with_retry = MagicMock(return_value=iter([page1, page2]))
+        twitter_client.client.users.get_by_ids.side_effect = requests.exceptions.Timeout("slow")
+
+        out = twitter_client.fetch_timeline(max_results=10)
+
+        assert [t["item_id"] for t in out] == ["1", "2"]
+        assert out[1]["quoted_tweet"]["author_username"] == "unknown"
 
     def test_memory_cache_expires(self, twitter_client, monkeypatch):
         clock = [1_000_000.0]
-        monkeypatch.setattr("src.twitter_client.time.time", lambda: clock[0])
+        monkeypatch.setattr("src.twitter_client.time.monotonic", lambda: clock[0])
         twitter_client.client.users.get_by_ids.return_value = _resp([_make_user("1", "old", "Old")])
         assert twitter_client._resolve_users(["1"])["1"]["username"] == "old"
 
@@ -840,3 +857,51 @@ class TestAuthorCacheReviewFixes:
         twitter_client.user_cache_days = 7
         twitter_client.fetch_user_tweets(["alice"])
         assert store.get_x_users_by_username.call_args[1] == {"max_age_days": 7}
+
+
+class TestRenderedAuthorsOnly:
+    def test_does_not_walk_past_previews(self, twitter_client):
+        # 1 quotes 50, which itself quotes 60: only 50's author is rendered.
+        twitter_client.user_store = FakeUserStore([_make_user("100", "alice", "Alice")])
+        twitter_client.client.posts.get_by_ids.return_value = _resp(
+            [_make_tweet(1, author_id="100", referenced_tweets=[{"type": "quoted", "id": "50"}])],
+            {"tweets": [
+                _make_tweet(50, author_id="200", referenced_tweets=[{"type": "quoted", "id": "60"}]),
+                _make_tweet(60, author_id="300"),
+            ]},
+        )
+        twitter_client.client.users.get_by_ids.return_value = _resp([_make_user("200", "bob", "Bob")])
+
+        out = twitter_client.fetch_tweets(["1"])
+
+        assert twitter_client.client.users.get_by_ids.call_args[1]["ids"] == ["200"]
+        assert out[0]["quoted_tweet"]["author_username"] == "bob"
+
+    def test_retweet_original_previews_included(self, twitter_client):
+        twitter_client.user_store = FakeUserStore([_make_user("100", "alice", "Alice")])
+        twitter_client.client.posts.get_by_ids.return_value = _resp(
+            [_make_tweet(1, author_id="100", referenced_tweets=[{"type": "retweeted", "id": "10"}])],
+            {"tweets": [
+                _make_tweet(10, author_id="200", referenced_tweets=[
+                    {"type": "quoted", "id": "11"}, {"type": "replied_to", "id": "12"}]),
+                _make_tweet(11, author_id="300"),
+                _make_tweet(12, author_id="400"),
+            ]},
+        )
+        twitter_client.fetch_tweets(["1"])
+        assert sorted(twitter_client.client.users.get_by_ids.call_args[1]["ids"]) == ["200", "300", "400"]
+
+    def test_malformed_references_are_ignored(self, twitter_client):
+        twitter_client.user_store = FakeUserStore(
+            [_make_user("100", "alice", "Alice"), _make_user("200", "bob", "Bob")]
+        )
+        twitter_client.client.posts.get_by_ids.return_value = _resp(
+            [_make_tweet(1, author_id="100", referenced_tweets=[
+                {"type": "quoted"}, {"id": "9"}, "junk", {"type": "replied_to", "id": 50}])],
+            {"tweets": [_make_tweet(50, author_id="200", referenced_tweets=[{"type": "quoted"}])]},
+        )
+
+        out = twitter_client.fetch_tweets(["1"])
+
+        assert out[0]["reply_to"]["author_username"] == "bob"
+        assert out[0]["raw_data"]["referenced_tweets"] == [{"type": "replied_to", "id": "50"}]

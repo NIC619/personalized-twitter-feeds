@@ -616,17 +616,25 @@ class DailyCurator:
                 break
             try:
                 known = self.db.get_items(missing)
-                to_fetch = [pid for pid in missing if pid not in known]
-                fetched = self.twitter.fetch_tweets(to_fetch) if to_fetch else []
             except Exception as e:
                 logger.warning(f"Reply parent lookup failed, continuing without: {e}")
                 break
+            to_fetch = [pid for pid in missing if pid not in known]
+            fetched_ok = True
+            try:
+                fetched = self.twitter.fetch_tweets(to_fetch) if to_fetch else []
+            except Exception as e:
+                # Parents already stored still join the batch this level.
+                logger.warning(f"Reply parent fetch failed, keeping stored parents only: {e}")
+                fetched, fetched_ok = [], False
             level = [known[pid] for pid in missing if pid in known]
             level += [t for t in fetched if t["item_id"] not in pool and t["item_id"] in wanted]
             for parent in level:
                 self._note_repliers(parent, wanted[parent["item_id"]])
                 pool[parent["item_id"]] = parent
                 added.append(parent)
+            if not fetched_ok:
+                break
             frontier = level
         return added
 

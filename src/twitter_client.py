@@ -44,6 +44,38 @@ def _full_tweet_text(tweet: dict) -> str:
     return tweet.get("text", "")
 
 
+def _refs(tweet: dict) -> list[dict]:
+    """A tweet's ``referenced_tweets`` as ``{"type", "id": str}``, dropping
+    malformed entries (no type or id)."""
+    out = []
+    for ref in tweet.get("referenced_tweets") or []:
+        if isinstance(ref, dict) and ref.get("type") and ref.get("id") is not None:
+            out.append({"type": ref["type"], "id": str(ref["id"])})
+    return out
+
+
+def _first_ref(refs: list[dict], ref_type: str) -> Optional[dict]:
+    return next((r for r in refs if r["type"] == ref_type), None)
+
+
+def _rendered_posts(tweet: dict, ref_tweets_map: dict) -> list[dict]:
+    """The posts ``_normalize_tweet`` takes an author from: the tweet, a
+    retweet's original (the subject), and the subject's first quoted and
+    first replied-to previews when they were expanded. Nothing deeper."""
+    posts = [tweet]
+    subject = tweet
+    rt = _first_ref(_refs(tweet), "retweeted")
+    if rt and rt["id"] in ref_tweets_map:
+        subject = ref_tweets_map[rt["id"]]
+        posts.append(subject)
+    subject_refs = _refs(subject)
+    for ref_type in ("quoted", "replied_to"):
+        ref = _first_ref(subject_refs, ref_type)
+        if ref and ref["id"] in ref_tweets_map:
+            posts.append(ref_tweets_map[ref["id"]])
+    return posts
+
+
 class TwitterClient:
     """X API v2 client using OAuth 1.0a User Context via official XDK."""
 
@@ -207,7 +239,7 @@ class TwitterClient:
         referenced_tweets_map = referenced_tweets_map or {}
         users = users or {}
 
-        referenced = tweet.get("referenced_tweets") or []
+        referenced = _refs(tweet)
         is_retweet = any(ref["type"] == "retweeted" for ref in referenced)
 
         # A retweet is recorded as the ORIGINAL tweet (its id, author, text,
@@ -221,11 +253,14 @@ class TwitterClient:
             for ref in referenced:
                 if ref["type"] != "retweeted":
                     continue
-                original = referenced_tweets_map.get(str(ref["id"]))
-                if original:
-                    orig_author = users.get(str(original.get("author_id")))
+                original = referenced_tweets_map.get(ref["id"])
+                orig_author = users.get(str(original.get("author_id"))) if original else None
+                # An original whose author could not be resolved is treated
+                # like a missing one: an "unknown" author would break the URL
+                # and misattribute votes.
+                if original and orig_author:
                     subject = original
-                    subject_author = orig_author or {"username": "unknown", "name": "Unknown"}
+                    subject_author = orig_author
                     retweeted_by = {
                         "author_username": author["username"],
                         "author_name": author["name"],
@@ -234,12 +269,12 @@ class TwitterClient:
                     }
                 break
 
-        subject_refs = subject.get("referenced_tweets") or []
+        subject_refs = _refs(subject)
         quoted_tweet = None
         for ref in subject_refs:
             if ref["type"] != "quoted":
                 continue
-            ref_tweet = referenced_tweets_map.get(str(ref["id"]))
+            ref_tweet = referenced_tweets_map.get(ref["id"])
             if ref_tweet:
                 ref_author = users.get(str(ref_tweet.get("author_id")))
                 quoted_tweet = {
@@ -312,7 +347,7 @@ class TwitterClient:
                 "entities": subject.get("entities"),
                 "conversation_id": str(subject["conversation_id"]) if subject.get("conversation_id") else None,
                 "referenced_tweets": [
-                    {"type": ref["type"], "id": str(ref["id"])}
+                    {"type": ref["type"], "id": ref["id"]}
                     for ref in subject_refs
                 ] if subject_refs else None,
                 "retweeted_by": retweeted_by,
@@ -401,21 +436,14 @@ class TwitterClient:
         given = {str(k): v for k, v in (known or {}).items()}
         if includes and "users" in includes:
             given.update({str(u["id"]): u for u in includes["users"]})
-        # Only posts reachable from ``tweets`` (a retweet's original, and
-        # what that original quotes or replies to): a sliced page's
-        # includes still hold the dropped posts' references, and each
-        # author looked up is billed.
-        ids = []
-        seen: set[str] = set()
-        frontier = list(tweets or [])
-        while frontier:
-            t = frontier.pop()
-            ids.append(t.get("author_id"))
-            for ref in t.get("referenced_tweets") or []:
-                rid = str(ref["id"])
-                if rid not in seen and rid in ref_tweets_map:
-                    seen.add(rid)
-                    frontier.append(ref_tweets_map[rid])
+        # Only authors the normalizer renders for ``tweets``: each one
+        # looked up is billed, and a sliced page's includes still carry the
+        # dropped posts' references.
+        ids = [
+            p.get("author_id")
+            for t in tweets or []
+            for p in _rendered_posts(t, ref_tweets_map)
+        ]
         return self._resolve_users(ids, given)
 
     def _resolve_users(self, user_ids, known=None) -> dict[str, dict]:
@@ -430,7 +458,7 @@ class TwitterClient:
         users = dict(known or {})
         want = [str(i) for i in dict.fromkeys(user_ids) if i and str(i) not in users]
         missing = []
-        oldest = time.time() - self.user_cache_days * 86400
+        oldest = time.monotonic() - self.user_cache_days * 86400
         for uid in want:
             hit = self._users.get(uid)
             if hit and hit[1] >= oldest:
@@ -446,7 +474,7 @@ class TwitterClient:
                 cached = {}
             # Stamped now although the row may be older: at worst a name is
             # 2x the TTL old before this process looks it up again.
-            now = time.time()
+            now = time.monotonic()
             self._users.update({uid: (u, now) for uid, u in cached.items()})
             users.update(cached)
             missing = [uid for uid in missing if uid not in cached]
@@ -494,12 +522,12 @@ class TwitterClient:
     def _lookup_users(self, user_ids: list[str]) -> list[dict]:
         """Look up users by id on X (billed per user returned).
 
-        A chunk that still fails after retries is logged and its authors'
-        posts are skipped; only when every chunk fails is the error raised,
-        since nothing in the batch could be attributed.
+        Never raises: a chunk that still fails after retries is logged and
+        only the posts whose author stayed unresolved are skipped (quote and
+        reply previews fall back to "unknown"). Posts with cached authors,
+        and earlier pages, are kept.
         """
         out: list[dict] = []
-        failures: list[Exception] = []
         chunks = [user_ids[i : i + 100] for i in range(0, len(user_ids), 100)]
         for chunk in chunks:
             try:
@@ -509,11 +537,8 @@ class TwitterClient:
                 )
             except TRANSIENT_ERRORS as e:
                 logger.error("X user lookup failed for %d ids, their posts are skipped: %s", len(chunk), e)
-                failures.append(e)
                 continue
             out += [self._user_record(u) for u in (getattr(response, "data", None) or [])]
-        if failures and len(failures) == len(chunks):
-            raise failures[-1]
         logger.info("Looked up %d of %d uncached X users", len(out), len(user_ids))
         return out
 
@@ -525,7 +550,7 @@ class TwitterClient:
         """Keep ``users`` in memory and write them to the store."""
         if not users:
             return
-        now = time.time()
+        now = time.monotonic()
         self._users.update({u["id"]: (u, now) for u in users})
         if self.user_store is not None:
             try:
