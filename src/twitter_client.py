@@ -26,6 +26,12 @@ TWEET_FIELDS = [
 # ``user_store`` and looked up on X only when missing or stale.
 TWEET_EXPANSIONS = ["referenced_tweets.id"]
 USER_FIELDS = ["username", "name"]
+# Transient X failures worth a retry, and contained per batch / per author.
+TRANSIENT_ERRORS = (
+    requests.exceptions.HTTPError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ConnectionError,
+)
 
 
 def _full_tweet_text(tweet: dict) -> str:
@@ -68,7 +74,7 @@ class TwitterClient:
         """
         self.user_store = user_store
         self.user_cache_days = user_cache_days
-        self._users: dict[str, dict] = {}
+        self._users: dict[str, tuple[dict, float]] = {}  # id → (user, cached at)
         oauth1 = OAuth1(
             api_key=api_key,
             api_secret=api_secret,
@@ -217,7 +223,7 @@ class TwitterClient:
                     continue
                 original = referenced_tweets_map.get(str(ref["id"]))
                 if original:
-                    orig_author = users.get(original.get("author_id"))
+                    orig_author = users.get(str(original.get("author_id")))
                     subject = original
                     subject_author = orig_author or {"username": "unknown", "name": "Unknown"}
                     retweeted_by = {
@@ -235,7 +241,7 @@ class TwitterClient:
                 continue
             ref_tweet = referenced_tweets_map.get(str(ref["id"]))
             if ref_tweet:
-                ref_author = users.get(ref_tweet.get("author_id"))
+                ref_author = users.get(str(ref_tweet.get("author_id")))
                 quoted_tweet = {
                     "author_username": ref_author["username"] if ref_author else "unknown",
                     "author_name": ref_author["name"] if ref_author else "Unknown",
@@ -253,7 +259,7 @@ class TwitterClient:
                 continue
             parent = referenced_tweets_map.get(str(ref["id"]))
             if parent:
-                parent_author = users.get(parent.get("author_id"))
+                parent_author = users.get(str(parent.get("author_id")))
                 reply_to = {
                     "author_username": parent_author["username"] if parent_author else "unknown",
                     "author_name": parent_author["name"] if parent_author else "Unknown",
@@ -356,9 +362,7 @@ class TwitterClient:
 
                     page_tweets = page.data[:max_per_user]
                     ref_tweets_map = self._ref_tweets(page.includes)
-                    users = self._authors_for(
-                        page_tweets, ref_tweets_map, page.includes, known={str(user_id): user}
-                    )
+                    users = self._authors_for(page_tweets, ref_tweets_map, page.includes)
 
                     for tweet in page_tweets:
                         author = users.get(str(tweet.get("author_id")), user)
@@ -369,7 +373,7 @@ class TwitterClient:
 
                 logger.info("Fetched %d tweets from @%s", count, username)
 
-            except requests.exceptions.HTTPError as e:
+            except TRANSIENT_ERRORS as e:
                 logger.error("Error fetching tweets for @%s: %s", username, e)
                 continue
 
@@ -397,8 +401,21 @@ class TwitterClient:
         given = {str(k): v for k, v in (known or {}).items()}
         if includes and "users" in includes:
             given.update({str(u["id"]): u for u in includes["users"]})
-        ids = [t.get("author_id") for t in tweets or []]
-        ids += [t.get("author_id") for t in ref_tweets_map.values()]
+        # Only posts reachable from ``tweets`` (a retweet's original, and
+        # what that original quotes or replies to): a sliced page's
+        # includes still hold the dropped posts' references, and each
+        # author looked up is billed.
+        ids = []
+        seen: set[str] = set()
+        frontier = list(tweets or [])
+        while frontier:
+            t = frontier.pop()
+            ids.append(t.get("author_id"))
+            for ref in t.get("referenced_tweets") or []:
+                rid = str(ref["id"])
+                if rid not in seen and rid in ref_tweets_map:
+                    seen.add(rid)
+                    frontier.append(ref_tweets_map[rid])
         return self._resolve_users(ids, given)
 
     def _resolve_users(self, user_ids, known=None) -> dict[str, dict]:
@@ -413,9 +430,11 @@ class TwitterClient:
         users = dict(known or {})
         want = [str(i) for i in dict.fromkeys(user_ids) if i and str(i) not in users]
         missing = []
+        oldest = time.time() - self.user_cache_days * 86400
         for uid in want:
-            if uid in self._users:
-                users[uid] = self._users[uid]
+            hit = self._users.get(uid)
+            if hit and hit[1] >= oldest:
+                users[uid] = hit[0]
             else:
                 missing.append(uid)
 
@@ -425,7 +444,10 @@ class TwitterClient:
             except Exception as e:
                 logger.warning("X user cache read failed, looking up on X: %s", e)
                 cached = {}
-            self._users.update(cached)
+            # Stamped now although the row may be older: at worst a name is
+            # 2x the TTL old before this process looks it up again.
+            now = time.time()
+            self._users.update({uid: (u, now) for uid, u in cached.items()})
             users.update(cached)
             missing = [uid for uid in missing if uid not in cached]
 
@@ -436,13 +458,21 @@ class TwitterClient:
         return users
 
     def _resolve_usernames(self, usernames: list[str]) -> dict[str, dict]:
-        """{lowercase handle: user} for ``usernames``: store first (an id
-        does not change, so any age), then one X lookup per 100 missing."""
+        """{lowercase handle: user} for ``usernames``: fresh store rows
+        first, then one X lookup per 100 missing.
+
+        Stars follow handles, as before this cache: once a row is past the
+        TTL the handle is resolved again, so a handle taken over by another
+        account is followed to it. A failed chunk is logged and its
+        authors are skipped this run.
+        """
         names = list(dict.fromkeys(u.lower().lstrip("@") for u in usernames if u))
         found: dict[str, dict] = {}
         if names and self.user_store is not None:
             try:
-                found = self.user_store.get_x_users_by_username(names)
+                found = self.user_store.get_x_users_by_username(
+                    names, max_age_days=self.user_cache_days
+                )
             except Exception as e:
                 logger.warning("X user cache read failed, looking up on X: %s", e)
         missing = [n for n in names if n not in found]
@@ -453,7 +483,7 @@ class TwitterClient:
                     lambda: self.client.users.get_by_usernames(usernames=chunk, user_fields=USER_FIELDS),
                     f"resolving {len(chunk)} handles",
                 )
-            except requests.exceptions.HTTPError as e:
+            except TRANSIENT_ERRORS as e:
                 logger.error("Error resolving handles %s: %s", chunk, e)
                 continue
             fetched = [self._user_record(u) for u in (getattr(response, "data", None) or [])]
@@ -462,15 +492,28 @@ class TwitterClient:
         return found
 
     def _lookup_users(self, user_ids: list[str]) -> list[dict]:
-        """Look up users by id on X (billed per user returned)."""
+        """Look up users by id on X (billed per user returned).
+
+        A chunk that still fails after retries is logged and its authors'
+        posts are skipped; only when every chunk fails is the error raised,
+        since nothing in the batch could be attributed.
+        """
         out: list[dict] = []
-        for i in range(0, len(user_ids), 100):
-            chunk = user_ids[i : i + 100]
-            response = self._with_retry(
-                lambda: self.client.users.get_by_ids(ids=chunk, user_fields=USER_FIELDS),
-                f"looking up {len(chunk)} users",
-            )
+        failures: list[Exception] = []
+        chunks = [user_ids[i : i + 100] for i in range(0, len(user_ids), 100)]
+        for chunk in chunks:
+            try:
+                response = self._with_retry(
+                    lambda: self.client.users.get_by_ids(ids=chunk, user_fields=USER_FIELDS),
+                    f"looking up {len(chunk)} users",
+                )
+            except TRANSIENT_ERRORS as e:
+                logger.error("X user lookup failed for %d ids, their posts are skipped: %s", len(chunk), e)
+                failures.append(e)
+                continue
             out += [self._user_record(u) for u in (getattr(response, "data", None) or [])]
+        if failures and len(failures) == len(chunks):
+            raise failures[-1]
         logger.info("Looked up %d of %d uncached X users", len(out), len(user_ids))
         return out
 
@@ -482,7 +525,8 @@ class TwitterClient:
         """Keep ``users`` in memory and write them to the store."""
         if not users:
             return
-        self._users.update({u["id"]: u for u in users})
+        now = time.time()
+        self._users.update({u["id"]: (u, now) for u in users})
         if self.user_store is not None:
             try:
                 self.user_store.save_x_users(users)
@@ -495,7 +539,7 @@ class TwitterClient:
         for attempt in range(max_retries):
             try:
                 return call()
-            except requests.exceptions.HTTPError as e:
+            except TRANSIENT_ERRORS as e:
                 if attempt < max_retries - 1:
                     wait_time = 2 ** (attempt + 1)
                     logger.warning(

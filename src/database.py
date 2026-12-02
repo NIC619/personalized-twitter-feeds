@@ -877,22 +877,31 @@ class DatabaseClient:
                 out[r["user_id"]] = {"id": r["user_id"], "username": r["username"], "name": r["name"]}
         return out
 
-    def get_x_users_by_username(self, usernames: list[str]) -> dict[str, dict]:
-        """Cached X authors by handle (any age: an id never changes) →
-        {lowercase username: {id, username, name}}."""
+    def get_x_users_by_username(
+        self, usernames: list[str], max_age_days: int = 30
+    ) -> dict[str, dict]:
+        """Cached X authors by handle, updated within ``max_age_days`` →
+        {lowercase username: {id, username, name}}. When a handle moved
+        between accounts, the most recently confirmed row wins."""
         names = list(dict.fromkeys(u.lower().lstrip("@") for u in usernames if u))
         if not names:
             return {}
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
         rows = (
             self.client.table("x_users")
             .select("user_id,username,name")
             .in_("username_lc", names)
+            .gte("updated_at", cutoff)
+            .order("updated_at", desc=True)
             .execute()
         ).data or []
-        return {
-            r["username"].lower(): {"id": r["user_id"], "username": r["username"], "name": r["name"]}
-            for r in rows
-        }
+        out: dict[str, dict] = {}
+        for r in rows:
+            out.setdefault(
+                r["username"].lower(),
+                {"id": r["user_id"], "username": r["username"], "name": r["name"]},
+            )
+        return out
 
     def save_x_users(self, users: list[dict]) -> None:
         """Upsert X authors ({id, username, name}) and stamp them fresh."""

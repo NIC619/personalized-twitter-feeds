@@ -450,14 +450,20 @@ class TestXUsers:
         age = datetime.now(timezone.utc) - datetime.fromisoformat(cutoff)
         assert col == "updated_at" and 29.9 < age.total_seconds() / 86400 < 30.1
 
-    def test_get_x_users_by_username_is_case_insensitive(self, db):
-        q = db.client.table.return_value.select.return_value.in_.return_value
-        q.execute.return_value = MagicMock(data=[{"user_id": "1", "username": "Alice", "name": "A"}])
+    def test_get_x_users_by_username_fresh_newest_wins(self, db):
+        sel = db.client.table.return_value.select.return_value
+        q = sel.in_.return_value.gte.return_value.order.return_value
+        q.execute.return_value = MagicMock(data=[
+            {"user_id": "2", "username": "Alice", "name": "Newer owner"},
+            {"user_id": "1", "username": "alice", "name": "Older owner"},
+        ])
 
-        out = db.get_x_users_by_username(["@Alice"])
+        out = db.get_x_users_by_username(["@Alice"], max_age_days=30)
 
-        assert db.client.table.return_value.select.return_value.in_.call_args[0] == ("username_lc", ["alice"])
-        assert out == {"alice": {"id": "1", "username": "Alice", "name": "A"}}
+        assert sel.in_.call_args[0] == ("username_lc", ["alice"])
+        assert sel.in_.return_value.gte.call_args[0][0] == "updated_at"
+        assert sel.in_.return_value.gte.return_value.order.call_args == (("updated_at",), {"desc": True})
+        assert out == {"alice": {"id": "2", "username": "Alice", "name": "Newer owner"}}
         assert db.get_x_users_by_username([]) == {}
 
     def test_save_x_users_stamps_and_skips_incomplete(self, db):

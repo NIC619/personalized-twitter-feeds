@@ -184,6 +184,9 @@ CREATE INDEX IF NOT EXISTS idx_x_users_username_lc ON public.x_users(username_lc
 ALTER TABLE public.x_users ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "anon_all" ON public.x_users;
 CREATE POLICY "anon_all" ON public.x_users FOR ALL TO anon USING (true) WITH CHECK (true);
+-- Hosted Supabase no longer exposes new public tables to the Data API by
+-- default; the bot talks to Supabase with the anon key, like every table here.
+GRANT SELECT, INSERT, UPDATE ON public.x_users TO anon, service_role;
 
 -- ------------------------------------------------------------ keywords
 CREATE TABLE IF NOT EXISTS public.blocked_keywords (
