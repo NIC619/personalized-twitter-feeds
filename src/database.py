@@ -856,6 +856,54 @@ class DatabaseClient:
         have = set(self.get_embeddings(list(items)).keys())
         return [it for iid, it in items.items() if iid not in have]
 
+    # ============================================================= x users
+
+    def get_x_users(
+        self, user_ids: list[str], max_age_days: int = 30, chunk_size: int = 200
+    ) -> dict[str, dict]:
+        """Cached X authors updated within ``max_age_days`` → {user_id: {id, username, name}}."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
+        ids = list(dict.fromkeys(str(i) for i in user_ids if i))
+        out: dict[str, dict] = {}
+        for i in range(0, len(ids), chunk_size):
+            rows = (
+                self.client.table("x_users")
+                .select("user_id,username,name")
+                .in_("user_id", ids[i : i + chunk_size])
+                .gte("updated_at", cutoff)
+                .execute()
+            ).data or []
+            for r in rows:
+                out[r["user_id"]] = {"id": r["user_id"], "username": r["username"], "name": r["name"]}
+        return out
+
+    def get_x_users_by_username(self, usernames: list[str]) -> dict[str, dict]:
+        """Cached X authors by handle (any age: an id never changes) →
+        {lowercase username: {id, username, name}}."""
+        names = list(dict.fromkeys(u.lower().lstrip("@") for u in usernames if u))
+        if not names:
+            return {}
+        rows = (
+            self.client.table("x_users")
+            .select("user_id,username,name")
+            .in_("username_lc", names)
+            .execute()
+        ).data or []
+        return {
+            r["username"].lower(): {"id": r["user_id"], "username": r["username"], "name": r["name"]}
+            for r in rows
+        }
+
+    def save_x_users(self, users: list[dict]) -> None:
+        """Upsert X authors ({id, username, name}) and stamp them fresh."""
+        records = [
+            {"user_id": str(u["id"]), "username": u["username"], "name": u.get("name"), "updated_at": _now()}
+            for u in users
+            if u.get("id") and u.get("username")
+        ]
+        if records:
+            self.client.table("x_users").upsert(records, on_conflict="user_id").execute()
+
     # =============================================================== feeds
 
     def save_feed(self, url: str, title: Optional[str] = None, site_url: Optional[str] = None) -> dict:

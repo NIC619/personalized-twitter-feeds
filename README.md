@@ -377,7 +377,7 @@ personalized-twitter-feeds/
 | `preference_profiles` | Versioned compiled Markdown profiles per domain plus `overall`. |
 
 ### Daily run
-1. **Fetch**: Pulls tweets from your home timeline (last 24 hours) plus starred authors' timelines. Retweets are recorded as the original tweet (the retweeter is credited separately). Replies pull in the tweets they answer, up to `REPLY_PARENT_DEPTH` levels, as items of their own
+1. **Fetch**: Pulls tweets from your home timeline (last 24 hours) plus starred authors' timelines. Retweets are recorded as the original tweet (the retweeter is credited separately). Replies pull in the tweets they answer, up to `REPLY_PARENT_DEPTH` levels, as items of their own. Authors come from the `x_users` cache, not X's billed user expansions; only new or 30-day-stale authors are looked up (migration `scripts/migrations/2026-12-02_x_users.sql` for existing deployments)
 2. **Pre-filter**: Blocked keywords are dropped before scoring
 3. **Neighbours**: Each tweet is embedded and its 3 most similar past votes are looked up in pgvector
 4. **Score**: Claude scores each tweet 0-100 against the compiled profile, seeing each tweet's own past-vote neighbours, and tags its domain

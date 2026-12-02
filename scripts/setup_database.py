@@ -172,6 +172,19 @@ DROP POLICY IF EXISTS "anon_all" ON public.muted_authors;
 CREATE POLICY "anon_all" ON public.favorite_authors FOR ALL TO anon USING (true) WITH CHECK (true);
 CREATE POLICY "anon_all" ON public.muted_authors FOR ALL TO anon USING (true) WITH CHECK (true);
 
+-- X author cache (id -> handle/name), so fetches skip billed user expansions
+CREATE TABLE IF NOT EXISTS public.x_users (
+    user_id TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    name TEXT,
+    username_lc TEXT GENERATED ALWAYS AS (lower(username)) STORED,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_x_users_username_lc ON public.x_users(username_lc);
+ALTER TABLE public.x_users ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "anon_all" ON public.x_users;
+CREATE POLICY "anon_all" ON public.x_users FOR ALL TO anon USING (true) WITH CHECK (true);
+
 -- ------------------------------------------------------------ keywords
 CREATE TABLE IF NOT EXISTS public.blocked_keywords (
     keyword TEXT PRIMARY KEY,

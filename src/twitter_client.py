@@ -11,6 +11,22 @@ from xdk.oauth1_auth import OAuth1
 
 logger = logging.getLogger(__name__)
 
+TWEET_FIELDS = [
+    "created_at",
+    "public_metrics",
+    "entities",
+    "author_id",
+    "conversation_id",
+    "referenced_tweets",
+    "note_tweet",
+]
+# Referenced tweets (retweet originals, quotes, reply parents) still come
+# expanded; their authors do not. X bills every user a response carries
+# ($0.01 each since 2026-11-23), so authors are resolved by id through
+# ``user_store`` and looked up on X only when missing or stale.
+TWEET_EXPANSIONS = ["referenced_tweets.id"]
+USER_FIELDS = ["username", "name"]
+
 
 def _full_tweet_text(tweet: dict) -> str:
     """Return the fullest available text for a tweet (note_tweet preferred)."""
@@ -32,6 +48,8 @@ class TwitterClient:
         access_token: str,
         access_secret: str,
         bearer_token: str,
+        user_store=None,
+        user_cache_days: int = 30,
     ):
         """Initialize XDK client with OAuth 1.0a credentials.
 
@@ -41,7 +59,16 @@ class TwitterClient:
             access_token: User's access token
             access_secret: User's access token secret
             bearer_token: App bearer token
+            user_store: Optional author cache with ``get_x_users``,
+                ``get_x_users_by_username`` and ``save_x_users``
+                (``DatabaseClient``). Without it authors are still cached
+                for the life of this client.
+            user_cache_days: Re-look-up a cached author older than this,
+                so renamed handles and display names catch up
         """
+        self.user_store = user_store
+        self.user_cache_days = user_cache_days
+        self._users: dict[str, dict] = {}
         oauth1 = OAuth1(
             api_key=api_key,
             api_secret=api_secret,
@@ -85,43 +112,24 @@ class TwitterClient:
         tweets = []
 
         # Tweet fields to request
-        tweet_fields = [
-            "created_at",
-            "public_metrics",
-            "entities",
-            "author_id",
-            "conversation_id",
-            "referenced_tweets",
-            "note_tweet",
-        ]
-        user_fields = ["username", "name", "profile_image_url"]
-        expansions = ["author_id", "referenced_tweets.id", "referenced_tweets.id.author_id"]
+        tweet_fields = TWEET_FIELDS
+        expansions = TWEET_EXPANSIONS
 
         for page in self._fetch_timeline_with_retry(
             max_results=min(100, max_results),
             start_time=self._format_time(start_time),
             tweet_fields=tweet_fields,
-            user_fields=user_fields,
             expansions=expansions,
         ):
             if not page.data:
                 break
 
-            # Build user lookup from includes
-            users = {}
-            if page.includes and "users" in page.includes:
-                for user in page.includes["users"]:
-                    users[user["id"]] = user
-
-            # Build referenced tweets lookup from includes
-            ref_tweets_map = {}
-            if page.includes and "tweets" in page.includes:
-                for ref_tweet in page.includes["tweets"]:
-                    ref_tweets_map[ref_tweet["id"]] = ref_tweet
+            ref_tweets_map = self._ref_tweets(page.includes)
+            users = self._authors_for(page.data, ref_tweets_map, page.includes)
 
             # Process tweets
             for tweet in page.data:
-                author = users.get(tweet.get("author_id"))
+                author = users.get(str(tweet.get("author_id")))
                 if not author:
                     logger.warning("No author found for tweet %s", tweet.get("id"))
                     continue
@@ -141,7 +149,6 @@ class TwitterClient:
         max_results: int,
         start_time: str,
         tweet_fields: list[str],
-        user_fields: list[str],
         expansions: list[str],
         max_retries: int = 3,
     ):
@@ -157,8 +164,7 @@ class TwitterClient:
                     max_results=max_results,
                     start_time=start_time,
                     tweet_fields=tweet_fields,
-                    user_fields=user_fields,
-                    expansions=expansions,
+                            expansions=expansions,
                 )
                 return
             except (
@@ -322,28 +328,18 @@ class TwitterClient:
             List of normalized tweet objects from all users
         """
         start_time = datetime.now(timezone.utc) - timedelta(hours=hours)
-        tweet_fields = [
-            "created_at",
-            "public_metrics",
-            "entities",
-            "author_id",
-            "conversation_id",
-            "referenced_tweets",
-            "note_tweet",
-        ]
-        user_fields = ["username", "name", "profile_image_url"]
-        expansions = ["author_id", "referenced_tweets.id", "referenced_tweets.id.author_id"]
+        tweet_fields = TWEET_FIELDS
+        expansions = TWEET_EXPANSIONS
+
+        starred = self._resolve_usernames(usernames)
 
         all_tweets = []
         for username in usernames:
             try:
-                # Resolve username to user ID
-                user_response = self._get_user_with_retry(username)
-                if not user_response or not user_response.data:
+                user = starred.get(username.lower().lstrip("@"))
+                if not user:
                     logger.warning("Could not resolve user: @%s", username)
                     continue
-
-                user = user_response.data
                 user_id = user["id"]
 
                 # Fetch user's recent tweets (first page only)
@@ -353,28 +349,19 @@ class TwitterClient:
                     max_results=max(max_per_user, 5),  # API minimum is 5
                     start_time=self._format_time(start_time),
                     tweet_fields=tweet_fields,
-                    user_fields=user_fields,
                     expansions=expansions,
                 ):
                     if not page.data:
                         break
 
-                    # Build user lookup from includes
-                    users = {}
-                    if page.includes and "users" in page.includes:
-                        for u in page.includes["users"]:
-                            users[u["id"]] = u
+                    page_tweets = page.data[:max_per_user]
+                    ref_tweets_map = self._ref_tweets(page.includes)
+                    users = self._authors_for(
+                        page_tweets, ref_tweets_map, page.includes, known={str(user_id): user}
+                    )
 
-                    # Build referenced tweets lookup from includes
-                    ref_tweets_map = {}
-                    if page.includes and "tweets" in page.includes:
-                        for ref_tweet in page.includes["tweets"]:
-                            ref_tweets_map[ref_tweet["id"]] = ref_tweet
-
-                    for tweet in page.data:
-                        if count >= max_per_user:
-                            break
-                        author = users.get(tweet.get("author_id"), user)
+                    for tweet in page_tweets:
+                        author = users.get(str(tweet.get("author_id")), user)
                         all_tweets.append(self._normalize_tweet(tweet, author, ref_tweets_map, users))
                         count += 1
 
@@ -392,17 +379,128 @@ class TwitterClient:
         )
         return all_tweets
 
-    def _get_user_with_retry(self, username: str, max_retries: int = 3):
-        """Resolve username to user object with retry."""
+    # ------------------------------------------------------------ authors
+
+    @staticmethod
+    def _ref_tweets(includes) -> dict[str, dict]:
+        """Expanded referenced tweets of a response, by id."""
+        if includes and "tweets" in includes:
+            return {str(t["id"]): t for t in includes["tweets"]}
+        return {}
+
+    def _authors_for(self, tweets, ref_tweets_map: dict, includes=None, known=None) -> dict[str, dict]:
+        """Authors of ``tweets`` and the tweets they reference → {user_id: user}.
+
+        Users the response already carries (``includes["users"]``) and
+        ``known`` are used as-is; the rest go through ``_resolve_users``.
+        """
+        given = {str(k): v for k, v in (known or {}).items()}
+        if includes and "users" in includes:
+            given.update({str(u["id"]): u for u in includes["users"]})
+        ids = [t.get("author_id") for t in tweets or []]
+        ids += [t.get("author_id") for t in ref_tweets_map.values()]
+        return self._resolve_users(ids, given)
+
+    def _resolve_users(self, user_ids, known=None) -> dict[str, dict]:
+        """{user_id: {id, username, name}} for ``user_ids``.
+
+        Order: ``known``, this client's memory, ``user_store`` (fresh
+        entries only), then one batched X lookup per 100 still missing,
+        which is written back to the store. Ids X cannot resolve
+        (suspended, deleted) are absent and their tweets are skipped as
+        before.
+        """
+        users = dict(known or {})
+        want = [str(i) for i in dict.fromkeys(user_ids) if i and str(i) not in users]
+        missing = []
+        for uid in want:
+            if uid in self._users:
+                users[uid] = self._users[uid]
+            else:
+                missing.append(uid)
+
+        if missing and self.user_store is not None:
+            try:
+                cached = self.user_store.get_x_users(missing, max_age_days=self.user_cache_days)
+            except Exception as e:
+                logger.warning("X user cache read failed, looking up on X: %s", e)
+                cached = {}
+            self._users.update(cached)
+            users.update(cached)
+            missing = [uid for uid in missing if uid not in cached]
+
+        if missing:
+            fetched = self._lookup_users(missing)
+            self._remember(fetched)
+            users.update({u["id"]: u for u in fetched})
+        return users
+
+    def _resolve_usernames(self, usernames: list[str]) -> dict[str, dict]:
+        """{lowercase handle: user} for ``usernames``: store first (an id
+        does not change, so any age), then one X lookup per 100 missing."""
+        names = list(dict.fromkeys(u.lower().lstrip("@") for u in usernames if u))
+        found: dict[str, dict] = {}
+        if names and self.user_store is not None:
+            try:
+                found = self.user_store.get_x_users_by_username(names)
+            except Exception as e:
+                logger.warning("X user cache read failed, looking up on X: %s", e)
+        missing = [n for n in names if n not in found]
+        for i in range(0, len(missing), 100):
+            chunk = missing[i : i + 100]
+            try:
+                response = self._with_retry(
+                    lambda: self.client.users.get_by_usernames(usernames=chunk, user_fields=USER_FIELDS),
+                    f"resolving {len(chunk)} handles",
+                )
+            except requests.exceptions.HTTPError as e:
+                logger.error("Error resolving handles %s: %s", chunk, e)
+                continue
+            fetched = [self._user_record(u) for u in (getattr(response, "data", None) or [])]
+            self._remember(fetched)
+            found.update({u["username"].lower(): u for u in fetched})
+        return found
+
+    def _lookup_users(self, user_ids: list[str]) -> list[dict]:
+        """Look up users by id on X (billed per user returned)."""
+        out: list[dict] = []
+        for i in range(0, len(user_ids), 100):
+            chunk = user_ids[i : i + 100]
+            response = self._with_retry(
+                lambda: self.client.users.get_by_ids(ids=chunk, user_fields=USER_FIELDS),
+                f"looking up {len(chunk)} users",
+            )
+            out += [self._user_record(u) for u in (getattr(response, "data", None) or [])]
+        logger.info("Looked up %d of %d uncached X users", len(out), len(user_ids))
+        return out
+
+    @staticmethod
+    def _user_record(user: dict) -> dict:
+        return {"id": str(user["id"]), "username": user["username"], "name": user.get("name")}
+
+    def _remember(self, users: list[dict]) -> None:
+        """Keep ``users`` in memory and write them to the store."""
+        if not users:
+            return
+        self._users.update({u["id"]: u for u in users})
+        if self.user_store is not None:
+            try:
+                self.user_store.save_x_users(users)
+            except Exception as e:
+                logger.warning("X user cache write failed: %s", e)
+
+    @staticmethod
+    def _with_retry(call, what: str, max_retries: int = 3):
+        """Run ``call`` with exponential backoff on HTTP errors."""
         for attempt in range(max_retries):
             try:
-                return self.client.users.get_by_username(username=username)
+                return call()
             except requests.exceptions.HTTPError as e:
                 if attempt < max_retries - 1:
                     wait_time = 2 ** (attempt + 1)
                     logger.warning(
-                        "Error resolving @%s (attempt %d): %s. Retrying in %ds...",
-                        username, attempt + 1, e, wait_time,
+                        "X API error %s (attempt %d): %s. Retrying in %ds...",
+                        what, attempt + 1, e, wait_time,
                     )
                     time.sleep(wait_time)
                 else:
@@ -414,7 +512,6 @@ class TwitterClient:
         max_results: int,
         start_time: str,
         tweet_fields: list[str],
-        user_fields: list[str],
         expansions: list[str],
         max_retries: int = 3,
     ):
@@ -426,8 +523,7 @@ class TwitterClient:
                     max_results=max_results,
                     start_time=start_time,
                     tweet_fields=tweet_fields,
-                    user_fields=user_fields,
-                    expansions=expansions,
+                            expansions=expansions,
                 )
                 return
             except requests.exceptions.HTTPError as e:
@@ -450,25 +546,15 @@ class TwitterClient:
         Returns:
             Normalized tweet dict, or None if not found
         """
-        tweet_fields = [
-            "created_at",
-            "public_metrics",
-            "entities",
-            "author_id",
-            "conversation_id",
-            "referenced_tweets",
-            "note_tweet",
-        ]
-        user_fields = ["username", "name", "profile_image_url"]
-        expansions = ["author_id", "referenced_tweets.id", "referenced_tweets.id.author_id"]
+        tweet_fields = TWEET_FIELDS
+        expansions = TWEET_EXPANSIONS
 
         for attempt in range(3):
             try:
                 response = self.client.posts.get_by_id(
                     id=item_id,
                     tweet_fields=tweet_fields,
-                    user_fields=user_fields,
-                    expansions=expansions,
+                            expansions=expansions,
                 )
                 break
             except requests.exceptions.HTTPError as e:
@@ -487,19 +573,10 @@ class TwitterClient:
 
         tweet = response.data
 
-        # Build user lookup from includes
-        users = {}
-        if response.includes and "users" in response.includes:
-            for user in response.includes["users"]:
-                users[user["id"]] = user
+        ref_tweets_map = self._ref_tweets(response.includes)
+        users = self._authors_for([tweet], ref_tweets_map, response.includes)
 
-        # Build referenced tweets lookup from includes
-        ref_tweets_map = {}
-        if response.includes and "tweets" in response.includes:
-            for ref_tweet in response.includes["tweets"]:
-                ref_tweets_map[ref_tweet["id"]] = ref_tweet
-
-        author = users.get(tweet.get("author_id"))
+        author = users.get(str(tweet.get("author_id")))
         if not author:
             logger.warning("No author found for tweet %s", item_id)
             return None
@@ -515,17 +592,8 @@ class TwitterClient:
         Returns:
             Normalized tweet dicts, in no particular order
         """
-        tweet_fields = [
-            "created_at",
-            "public_metrics",
-            "entities",
-            "author_id",
-            "conversation_id",
-            "referenced_tweets",
-            "note_tweet",
-        ]
-        user_fields = ["username", "name", "profile_image_url"]
-        expansions = ["author_id", "referenced_tweets.id", "referenced_tweets.id.author_id"]
+        tweet_fields = TWEET_FIELDS
+        expansions = TWEET_EXPANSIONS
 
         ids = list(dict.fromkeys(str(i) for i in item_ids if i))
         out: list[dict] = []
@@ -537,8 +605,7 @@ class TwitterClient:
                     response = self.client.posts.get_by_ids(
                         ids=chunk,
                         tweet_fields=tweet_fields,
-                        user_fields=user_fields,
-                        expansions=expansions,
+                                    expansions=expansions,
                     )
                     break
                 except requests.exceptions.HTTPError as e:
@@ -555,17 +622,11 @@ class TwitterClient:
             if not response or not response.data:
                 continue
 
-            users = {}
-            if response.includes and "users" in response.includes:
-                for user in response.includes["users"]:
-                    users[user["id"]] = user
-            ref_tweets_map = {}
-            if response.includes and "tweets" in response.includes:
-                for ref_tweet in response.includes["tweets"]:
-                    ref_tweets_map[ref_tweet["id"]] = ref_tweet
+            ref_tweets_map = self._ref_tweets(response.includes)
+            users = self._authors_for(response.data, ref_tweets_map, response.includes)
 
             for tweet in response.data:
-                author = users.get(tweet.get("author_id"))
+                author = users.get(str(tweet.get("author_id")))
                 if not author:
                     logger.warning("No author found for tweet %s", tweet.get("id"))
                     continue

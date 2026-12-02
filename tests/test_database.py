@@ -432,3 +432,37 @@ class TestGetScoredIds:
         db.client.table.return_value.select.return_value.in_.assert_called_once_with(
             "item_id", ["1", "2"]
         )
+
+
+# --- x_users author cache ---
+
+class TestXUsers:
+    def test_get_x_users_only_fresh_rows(self, db):
+        q = db.client.table.return_value.select.return_value.in_.return_value.gte.return_value
+        q.execute.return_value = MagicMock(data=[{"user_id": "1", "username": "a", "name": "A"}])
+
+        out = db.get_x_users(["1", "2", "1"], max_age_days=30)
+
+        assert out == {"1": {"id": "1", "username": "a", "name": "A"}}
+        sel = db.client.table.return_value.select.return_value
+        assert sel.in_.call_args[0] == ("user_id", ["1", "2"])
+        col, cutoff = sel.in_.return_value.gte.call_args[0]
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(cutoff)
+        assert col == "updated_at" and 29.9 < age.total_seconds() / 86400 < 30.1
+
+    def test_get_x_users_by_username_is_case_insensitive(self, db):
+        q = db.client.table.return_value.select.return_value.in_.return_value
+        q.execute.return_value = MagicMock(data=[{"user_id": "1", "username": "Alice", "name": "A"}])
+
+        out = db.get_x_users_by_username(["@Alice"])
+
+        assert db.client.table.return_value.select.return_value.in_.call_args[0] == ("username_lc", ["alice"])
+        assert out == {"alice": {"id": "1", "username": "Alice", "name": "A"}}
+        assert db.get_x_users_by_username([]) == {}
+
+    def test_save_x_users_stamps_and_skips_incomplete(self, db):
+        db.save_x_users([{"id": 1, "username": "a", "name": "A"}, {"id": "2", "username": None}])
+        records = db.client.table.return_value.upsert.call_args[0][0]
+        assert [r["user_id"] for r in records] == ["1"]
+        assert records[0]["updated_at"]
+        assert db.client.table.return_value.upsert.call_args[1] == {"on_conflict": "user_id"}
