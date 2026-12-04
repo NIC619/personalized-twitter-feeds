@@ -120,16 +120,18 @@ class TelegramCurator(
             mark_sent_callback: Async function(item_id, telegram_message_id) → None; persists
                 the message id for items sent outside the daily digest
             redirect_base_url: Public base URL for /r/<item_id> tracking links (None = direct links)
-            owner_id: User id allowed to act when ``chat_id`` is a group (None:
-                anyone in the chat; fine for the usual private chat)
+            owner_id: User id allowed to act. Required when ``chat_id`` is a
+                group (negative id); a private chat is its owner already.
         """
         self.bot_token = bot_token
         self.chat_id = chat_id
         self.owner_id = owner_id
         if owner_id is None and str(chat_id).startswith("-"):
-            logger.warning(
-                "TELEGRAM_CHAT_ID is a group and TELEGRAM_OWNER_ID is unset: "
-                "every member of the group can command and vote."
+            # Fail closed: in a group, the chat alone would let every member
+            # command and vote.
+            raise ValueError(
+                "TELEGRAM_CHAT_ID is a group chat: set TELEGRAM_OWNER_ID to your "
+                "Telegram user id so only you can command and vote."
             )
         self.feedback_callback = feedback_callback
         self.favorite_author_callback = favorite_author_callback

@@ -1774,9 +1774,13 @@ class TestOwnerUserInGroup:
         upd.effective_user = SimpleNamespace(id=user_id) if user_id is not None else None
         return upd
 
-    def test_group_without_owner_admits_members(self):
-        bot = TelegramCurator(bot_token="fake:token", chat_id="-100")
-        assert bot._is_owner_update(self._update(-100, 5))
+    def test_group_without_owner_refuses_to_start(self):
+        with pytest.raises(ValueError, match="TELEGRAM_OWNER_ID"):
+            TelegramCurator(bot_token="fake:token", chat_id="-100")
+
+    def test_private_chat_needs_no_owner(self):
+        bot = TelegramCurator(bot_token="fake:token", chat_id="12345")
+        assert bot._is_owner_update(self._update(12345, 12345))
 
     def test_group_with_owner_admits_only_owner(self):
         bot = TelegramCurator(bot_token="fake:token", chat_id="-100", owner_id="7")
@@ -1784,10 +1788,6 @@ class TestOwnerUserInGroup:
         assert not bot._is_owner_update(self._update(-100, 5))
         assert not bot._is_owner_update(self._update(-100, None))  # anonymous reaction
         assert not bot._is_owner_update(self._update(-200, 7))  # owner, wrong chat
-
-    def test_group_without_owner_warns(self, caplog):
-        TelegramCurator(bot_token="fake:token", chat_id="-100")
-        assert any("TELEGRAM_OWNER_ID is unset" in r.message for r in caplog.records)
 
     def test_member_rejection_stops_dispatch(self):
         from telegram.ext import ApplicationHandlerStop

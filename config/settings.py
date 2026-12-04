@@ -23,8 +23,8 @@ class Settings(BaseSettings):
     telegram_chat_id: str = Field(..., description="Telegram chat ID")
     telegram_owner_id: Optional[str] = Field(
         default=None,
-        description="Your Telegram user id. Only needed when TELEGRAM_CHAT_ID is a "
-                    "group: then only this user may command the bot, tap or react.",
+        description="Your Telegram user id. Required when TELEGRAM_CHAT_ID is a "
+                    "group: only this user may command the bot, tap or react.",
     )
 
     # Supabase
