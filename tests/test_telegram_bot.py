@@ -1784,6 +1784,7 @@ class TestKeyboardOrdering:
         vote_bot.application.bot.edit_message_reply_markup = AsyncMock(side_effect=edit)
 
         await vote_bot._record_vote("42", Vote("up", 1), 100, source="button", grace=True)
+        old_save = vote_bot._pending_feedback["42"]["task"]
         await asyncio.wait_for(first_edit_entered.wait(), 1)  # old edit in flight
         assert "42" not in vote_bot._pending_feedback  # past the point Codex hit
         newer = asyncio.create_task(
@@ -1792,6 +1793,7 @@ class TestKeyboardOrdering:
         await asyncio.sleep(0.01)
         release_first.set()
         await asyncio.wait_for(newer, 1)
+        await asyncio.wait_for(old_save, 1)  # the old edit has landed too
         await asyncio.gather(*vote_bot._tasks, return_exceptions=True)
         from src.feedback_flow import voted_buttons
         final = [b.text for row in voted_buttons("42", Vote("down", 1), undo=False).inline_keyboard for b in row]
