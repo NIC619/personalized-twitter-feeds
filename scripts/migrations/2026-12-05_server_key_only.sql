@@ -10,7 +10,7 @@
 -- Running this while anything still uses the anon key breaks it.
 --
 -- Scope: objects in public that the running role owns (directly or through
--- a role it belongs to) and that are not part of an extension. Others (an
+-- a role whose privileges it inherits) and that are not part of an extension. Others (an
 -- extension's tables, supabase_admin's objects) can't be changed by it and
 -- are left alone; the last step lists any of them anon can still reach.
 -- On app-owned objects the last step verifies the result and fails the
@@ -29,7 +29,7 @@ BEGIN
         JOIN pg_class c ON c.oid = pol.polrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'public'
-          AND pg_has_role(current_user, c.relowner, 'MEMBER')
+          AND pg_has_role(current_user, c.relowner, 'USAGE')
           AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
                           AND d.objid = c.oid AND d.deptype = 'e')
           AND (pol.polroles @> ARRAY[0::oid]  -- PUBLIC
@@ -53,7 +53,7 @@ BEGIN
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
-          AND pg_has_role(current_user, c.relowner, 'MEMBER')
+          AND pg_has_role(current_user, c.relowner, 'USAGE')
           AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
                           AND d.objid = c.oid AND d.deptype = 'e')
     LOOP
@@ -81,7 +81,7 @@ BEGIN
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = 'public'
-          AND pg_has_role(current_user, p.proowner, 'MEMBER')
+          AND pg_has_role(current_user, p.proowner, 'USAGE')
           AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass
                           AND d.objid = p.oid AND d.deptype = 'e')
     LOOP
@@ -105,19 +105,34 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE O
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO service_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO service_role;
 
--- 5. Verify effective access (grants via PUBLIC and role membership count).
---    App-owned object still reachable by anon/authenticated → the migration
---    fails. Anything else in public they can reach (not ours to change) is
---    listed as a WARNING to review by hand.
+-- 5. Verify effective access: has_*_privilege counts grants through PUBLIC
+--    and inherited roles; every table privilege (MAINTAIN too on PG17+) and
+--    column-level grants are checked. The app's own objects are named below,
+--    so they count even if the running role doesn't own them (wrong role →
+--    fail, not a warning). Any app object still reachable by
+--    anon/authenticated fails the migration; anything else in public they
+--    can reach (not ours to change) is listed as a WARNING to review by hand.
 DO $$
-DECLARE r record; leaks text := '';
+DECLARE
+    r record;
+    leaks text := '';
+    table_privs text := 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER';
+    app_relations text[] := ARRAY['items', 'signals', 'item_embeddings', 'preference_profiles',
+                                  'feeds', 'x_users', 'blocked_keywords', 'error_log',
+                                  'favorite_authors', 'muted_authors'];
+    app_routines text[] := ARRAY['match_voted_items', 'set_vote_reason_if_latest'];
 BEGIN
+    IF current_setting('server_version_num')::int >= 170000 THEN
+        table_privs := table_privs || ', MAINTAIN';
+    END IF;
     FOR r IN
         SELECT format('%s %s', CASE WHEN c.relkind = 'S' THEN 'sequence' ELSE 'relation' END, c.relname) AS what,
-               pg_has_role(current_user, c.relowner, 'MEMBER')
-                 AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
-                                 AND d.objid = c.oid AND d.deptype = 'e') AS ours,
-               pg_get_userbyid(c.relowner) AS owner
+               c.relname = ANY(app_relations)
+                 OR (pg_has_role(current_user, c.relowner, 'USAGE')
+                     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
+                                     AND d.objid = c.oid AND d.deptype = 'e')) AS ours,
+               pg_get_userbyid(c.relowner) AS owner,
+               role.name AS grantee
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
         CROSS JOIN (VALUES ('anon'), ('authenticated')) AS role(name)
@@ -125,14 +140,17 @@ BEGIN
           AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role.name)
           AND CASE WHEN c.relkind = 'S'
                    THEN has_sequence_privilege(role.name, c.oid, 'USAGE, SELECT, UPDATE')
-                   ELSE has_table_privilege(role.name, c.oid, 'SELECT, INSERT, UPDATE, DELETE')
+                   ELSE has_table_privilege(role.name, c.oid, table_privs)
+                        OR has_any_column_privilege(role.name, c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
               END
         UNION
         SELECT format('routine %s', p.oid::regprocedure),
-               pg_has_role(current_user, p.proowner, 'MEMBER')
-                 AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass
-                                 AND d.objid = p.oid AND d.deptype = 'e'),
-               pg_get_userbyid(p.proowner)
+               p.proname = ANY(app_routines)
+                 OR (pg_has_role(current_user, p.proowner, 'USAGE')
+                     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass
+                                     AND d.objid = p.oid AND d.deptype = 'e')),
+               pg_get_userbyid(p.proowner),
+               role.name
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         CROSS JOIN (VALUES ('anon'), ('authenticated')) AS role(name)
@@ -143,13 +161,13 @@ BEGIN
                           AND d.objid = p.oid AND d.deptype = 'e')
     LOOP
         IF r.ours THEN
-            leaks := leaks || ' ' || r.what;
+            leaks := leaks || format(E'\n  %s (owner %s) reachable by %s', r.what, r.owner, r.grantee);
         ELSE
-            RAISE WARNING 'public % (owned by %) is still reachable by anon/authenticated; not changed by this migration',
-                r.what, r.owner;
+            RAISE WARNING 'public % (owned by %) is still reachable by %; not changed by this migration',
+                r.what, r.owner, r.grantee;
         END IF;
     END LOOP;
     IF leaks <> '' THEN
-        RAISE EXCEPTION 'anon/authenticated can still reach:%', leaks;
+        RAISE EXCEPTION 'App objects still reachable (run as their owner; check grants to roles anon/authenticated inherit):%', leaks;
     END IF;
 END $$;
