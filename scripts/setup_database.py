@@ -60,9 +60,11 @@ CREATE TABLE IF NOT EXISTS public.signals (
     reason TEXT,
     source TEXT,
     telegram_message_id BIGINT,
+    prompt_message_id BIGINT,                     -- vote's reason prompt (restart recovery)
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_signals_item ON public.signals(item_id);
+CREATE INDEX IF NOT EXISTS idx_signals_prompt ON public.signals(prompt_message_id) WHERE prompt_message_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_signals_kind_created ON public.signals(kind, created_at DESC);
 ALTER TABLE public.signals ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "anon_all" ON public.signals;

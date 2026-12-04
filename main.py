@@ -259,6 +259,12 @@ def init_components(settings, num_tweets=None, hours=None):
     async def on_mark_sent(item_id: str, telegram_message_id: int) -> None:
         await asyncio.to_thread(db.mark_item_sent, item_id, telegram_message_id)
 
+    async def on_link_prompt(signal_id: int, prompt_message_id: int) -> None:
+        await asyncio.to_thread(db.link_reason_prompt, signal_id, prompt_message_id)
+
+    async def on_prompt_vote(prompt_message_id: int) -> dict | None:
+        return await asyncio.to_thread(db.get_vote_by_prompt, prompt_message_id)
+
     # "Rest are meh": the curator is built after the bot, so resolve it at call time
     async def on_meh(since, until) -> int:
         return await asyncio.to_thread(curator.mark_rest_meh, since, until)
@@ -463,6 +469,8 @@ def init_components(settings, num_tweets=None, hours=None):
         lookup_message_callback=on_lookup_message,
         mark_sent_callback=on_mark_sent,
         meh_callback=on_meh,
+        link_prompt_callback=on_link_prompt,
+        prompt_vote_callback=on_prompt_vote,
         redirect_base_url=redirect_base_url,
     )
 

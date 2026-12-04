@@ -58,6 +58,7 @@ class PromptMeta:
     voted_message_id: Optional[int]  # the item message that was voted on
     adopted: bool  # recovered from the message text after a restart
     generation: Optional[int] = None  # live prompts: the vote generation it was proposed for
+    signal_id: Optional[int] = None  # recovered prompts: the exact vote row, from the DB link
 
 
 class FeedbackMixin:
@@ -107,7 +108,7 @@ class FeedbackMixin:
             msg_id = getattr(query.message, "message_id", None)
             prompt = self._item_prompts.get(item_id)
             if prompt is None or prompt[0] != msg_id:
-                prompt, expired = self._recover_prompt(
+                prompt, expired, _ = await self._recover_prompt(
                     item_id, query.message, voted_message_id,
                     allow_revoted=action == "rsn_skip",
                 )
@@ -424,6 +425,7 @@ class FeedbackMixin:
             # The row this vote created, so its reason prompt writes to
             # exactly this row (or knows there is none).
             self._vote_signals[item_id] = (generation, signal_id, write_failed)
+            await self._link_prompt(item_id)
             staged = self._staged_prompts.pop(item_id, None)
             if staged is not None and notes and write_failed:
                 await self._edit_prompt(
@@ -545,30 +547,73 @@ class FeedbackMixin:
         self._reason_prompts[sent.message_id] = item_id
         self._item_prompts[item_id] = (sent.message_id, proposal)
         self._prompt_meta[item_id] = PromptMeta(vote, message_id, False, generation)
+        await self._link_prompt(item_id)
 
-    def _recover_prompt(
-        self, item_id: str, message, voted_message_id: Optional[int] = None,
+    async def _link_prompt(self, item_id: str) -> None:
+        """Persist prompt message → vote row once both exist (whichever comes
+        second calls this), so a restart can recover the exact vote."""
+        prompt = self._item_prompts.get(item_id)
+        meta = self._prompt_meta.get(item_id)
+        row = self._vote_signals.get(item_id)
+        if not (prompt and meta and row and self.link_prompt_callback) or meta.adopted:
+            return
+        generation, signal_id, failed = row
+        if failed or signal_id is None or generation != meta.generation:
+            return
+        if prompt[0] in self._linked_prompts:
+            return
+        self._linked_prompts.add(prompt[0])
+        try:
+            await self.link_prompt_callback(signal_id, prompt[0])
+        except Exception as e:
+            # Recovery falls back to the voted message id in the keyboard
+            logger.warning(f"Could not link reason prompt for {item_id}: {e}")
+
+    async def _recover_prompt(
+        self, item_id: Optional[str], message, voted_message_id: Optional[int] = None,
         allow_revoted: bool = False,
-    ) -> tuple[Optional[tuple[int, str]], Optional[str]]:
+    ) -> tuple[Optional[tuple[int, str]], Optional[str], Optional[str]]:
         """Adopt a prompt this process does not track (sent before a restart).
 
-        Returns (prompt, None) when adopted; (None, text) when the message
-        should be expired with ``text``; (None, None) when it is not an open
-        prompt at all (completed, closed or inaccessible) and is left alone.
+        The vote row linked to the prompt in the DB identifies the item and
+        the exact vote; without a link (older prompt, or the link write
+        failed) ``item_id`` / ``voted_message_id`` from the keyboard are used.
+
+        Returns (prompt, None, item_id) when adopted; (None, text, item_id)
+        when the message should be expired with ``text``; (None, None, None)
+        when it is not an open prompt (completed, closed, inaccessible) or
+        cannot be tied to an item, and is left alone.
         """
         msg_id = getattr(message, "message_id", None)
         if msg_id in self._closed_prompts or self._parse_prompt_message(message) is None:
-            return None, None
+            return None, None, None
+        linked = None
+        if self.prompt_vote_callback and isinstance(msg_id, int):
+            try:
+                linked = await self.prompt_vote_callback(msg_id)
+            except Exception as e:
+                logger.warning(f"Prompt link lookup failed for {msg_id}: {e}")
+        if linked:
+            if item_id is not None and linked.get("item_id") != item_id:
+                return None, None, None  # keyboard and link disagree: touch nothing
+            item_id = linked.get("item_id")
+        if not item_id:
+            return None, None, None
         if item_id in self._item_prompts:
             # An older prompt: a newer prompt owns this item now
-            return None, "⌛ Outdated prompt; use the newer one."
+            return None, "⌛ Outdated prompt; use the newer one.", item_id
         if not allow_revoted and item_id in self._item_votes:
             # Voted again since this (pre-restart) prompt was sent
-            return None, "⌛ This vote changed; reason not saved."
-        return self._adopt_reason_prompt(item_id, message, voted_message_id), None
+            return None, "⌛ This vote changed; reason not saved.", item_id
+        prompt = self._adopt_reason_prompt(
+            item_id, message, voted_message_id,
+            signal_id=linked.get("id") if linked else None,
+        )
+        return prompt, None, item_id
 
     def _adopt_reason_prompt(
         self, item_id: str, message, voted_message_id: Optional[int] = None,
+        signal_id: Optional[int] = None,
     ) -> Optional[tuple[int, str]]:
         """Re-register a prompt the bot no longer tracks (e.g. sent before a restart).
 
@@ -592,8 +637,17 @@ class FeedbackMixin:
         self._reason_prompts[message.message_id] = item_id
         self._prompt_meta[item_id] = PromptMeta(
             vote, parent_id if isinstance(parent_id, int) else None, adopted=True,
+            signal_id=signal_id,
         )
         return prompt
+
+    async def _forget_prompt(self, message_id: int) -> None:
+        """Untrack an adopted prompt, leaving the message as it is (it can be
+        re-adopted, e.g. by tapping ✏️)."""
+        item_id = self._reason_prompts.pop(message_id, None)
+        if item_id is not None:
+            self._item_prompts.pop(item_id, None)
+            self._prompt_meta.pop(item_id, None)
 
     @staticmethod
     def _parse_prompt_message(message) -> Optional[tuple[Vote, str]]:
@@ -653,6 +707,14 @@ class FeedbackMixin:
                 if prompt:
                     self._staged_prompts[item_id] = prompt[0]  # re-edited if the insert fails
                 status = "pending"
+        elif meta.adopted and meta.signal_id is not None and self.reason_confirm_callback:
+            # Recovered through the DB link: exactly the row it was for
+            try:
+                ok = await self.reason_confirm_callback(item_id, reason, signal_id=meta.signal_id)
+                status = "saved" if ok else "stale"
+            except Exception as e:
+                logger.error(f"Error saving reason for {item_id}: {e}")
+                return "error"
         elif meta.adopted and meta.voted_message_id is None:
             pass  # recovered without its voted message: can't prove which vote
         elif self.reason_confirm_callback:

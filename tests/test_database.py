@@ -500,3 +500,23 @@ class TestXUsers:
         assert [r["user_id"] for r in records] == ["1"]
         assert records[0]["updated_at"]
         assert db.client.table.return_value.upsert.call_args[1] == {"on_conflict": "user_id"}
+
+
+class TestReasonPromptLink:
+    def test_link_updates_vote_row(self, db):
+        db.link_reason_prompt(7, 555)
+        t = db.client.table
+        t.assert_called_with("signals")
+        t.return_value.update.assert_called_once_with({"prompt_message_id": 555})
+        upd = t.return_value.update.return_value
+        upd.eq.assert_called_once_with("id", 7)
+        upd.eq.return_value.eq.assert_called_once_with("kind", "vote")
+
+    def test_get_vote_by_prompt(self, db):
+        q = (db.client.table.return_value.select.return_value
+             .eq.return_value.eq.return_value.order.return_value.limit.return_value)
+        q.execute.return_value = MagicMock(data=[{"id": 7, "item_id": "42"}])
+        assert db.get_vote_by_prompt(555) == {"id": 7, "item_id": "42"}
+        db.client.table.return_value.select.return_value.eq.assert_called_once_with("prompt_message_id", 555)
+        q.execute.return_value = MagicMock(data=[])
+        assert db.get_vote_by_prompt(555) is None

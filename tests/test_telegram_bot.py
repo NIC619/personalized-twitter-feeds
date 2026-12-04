@@ -1785,3 +1785,117 @@ class TestEditReasonAcrossRestart:
         assert await vote_bot._handle_text_signals(update)
         vote_bot.reason_confirm_callback.assert_not_awaited()
         vote_bot.note_callback.assert_awaited_once()
+
+
+class TestPromptVoteLink:
+    """Prompt → exact vote row, persisted, so recovery never guesses."""
+
+    @pytest.fixture
+    def linked_bot(self, vote_bot):
+        vote_bot.link_prompt_callback = AsyncMock()
+        vote_bot.prompt_vote_callback = AsyncMock(return_value=None)
+        return vote_bot
+
+    @pytest.mark.asyncio
+    async def test_link_written_once_both_exist(self, linked_bot):
+        from src.feedback_flow import Vote
+        linked_bot.feedback_callback = AsyncMock(return_value=9)
+        await linked_bot._record_vote("42", Vote("up", 1), 100, source="reaction", grace=False)
+        await asyncio.gather(*linked_bot._tasks)  # the proposal → prompt (msg 555)
+        linked_bot.link_prompt_callback.assert_awaited_once_with(9, 555)
+        await linked_bot._link_prompt("42")
+        assert linked_bot.link_prompt_callback.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_no_link_for_other_generation_or_failed_write(self, linked_bot):
+        from src.feedback_flow import Vote
+        linked_bot._item_prompts["42"] = (555, "p")
+        linked_bot._prompt_meta["42"] = PromptMeta(Vote("up", 1), 100, False, 2)
+        linked_bot._vote_signals["42"] = (1, 9, False)
+        await linked_bot._link_prompt("42")
+        linked_bot._vote_signals["42"] = (2, None, True)
+        await linked_bot._link_prompt("42")
+        linked_bot.link_prompt_callback.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_link_failure_is_logged_not_raised(self, linked_bot):
+        from src.feedback_flow import Vote
+        linked_bot.link_prompt_callback.side_effect = RuntimeError("db down")
+        linked_bot._item_prompts["42"] = (555, "p")
+        linked_bot._prompt_meta["42"] = PromptMeta(Vote("up", 1), 100, False, 1)
+        linked_bot._vote_signals["42"] = (1, 9, False)
+        await linked_bot._link_prompt("42")
+
+    @staticmethod
+    def _reply_to(replied, text="my own words"):
+        msg = MagicMock()
+        msg.text = text
+        msg.chat_id = 12345
+        msg.reply_to_message = replied
+        msg.reply_text = AsyncMock()
+        update = MagicMock(); update.message = msg
+        return update, msg
+
+    @staticmethod
+    def _prompt(keyboard=None, edit=True):
+        from src.feedback_flow import Vote, reason_edit_text, reason_prompt_text
+        fn = reason_edit_text if edit else reason_prompt_text
+        return SimpleNamespace(
+            message_id=555,
+            text=fn(Vote("up", 1), "guess").replace("<i>", "").replace("</i>", ""),
+            reply_markup=keyboard,
+        )
+
+    @pytest.mark.asyncio
+    async def test_typed_reply_after_restart_writes_linked_row(self, linked_bot):
+        # Codex's case: a newer vote with the same value/strength/message also
+        # matches the latest-vote fields; the link names the old row exactly.
+        linked_bot.prompt_vote_callback.return_value = {"id": 7, "item_id": "42", "value": "up", "strength": 1}
+        update, msg = self._reply_to(self._prompt(keyboard=None))  # no keyboard needed
+        assert await linked_bot._handle_text_signals(update)
+        linked_bot.prompt_vote_callback.assert_awaited_once_with(555)
+        linked_bot.reason_confirm_callback.assert_awaited_once_with("42", "my own words", signal_id=7)
+        msg.reply_text.assert_awaited_once_with("✅ Reason saved.")
+
+    @pytest.mark.asyncio
+    async def test_button_after_restart_writes_linked_row(self, linked_bot):
+        linked_bot.prompt_vote_callback.return_value = {"id": 7, "item_id": "42"}
+        update, query = _query("rsn_ok:42:100", message_id=555)
+        query.message.text = self._prompt(edit=False).text
+        query.message.reply_to_message = SimpleNamespace(message_id=100)
+        await linked_bot._handle_feedback(update, MagicMock())
+        linked_bot.reason_confirm_callback.assert_awaited_once_with("42", "guess", signal_id=7)
+
+    @pytest.mark.asyncio
+    async def test_link_for_other_item_is_ignored(self, linked_bot):
+        linked_bot.prompt_vote_callback.return_value = {"id": 7, "item_id": "99"}
+        update, query = _query("rsn_ok:42:100", message_id=555)
+        query.message.text = self._prompt(edit=False).text
+        await linked_bot._handle_feedback(update, MagicMock())
+        linked_bot.reason_confirm_callback.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unlinked_prompt_falls_back_to_keyboard(self, linked_bot):
+        from src.feedback_flow import reason_prompt_buttons
+        update, _ = self._reply_to(self._prompt(keyboard=reason_prompt_buttons("42", 100)))
+        assert await linked_bot._handle_text_signals(update)
+        linked_bot.reason_confirm_callback.assert_awaited_once_with(
+            "42", "my own words", vote="up", strength=1, message_id=100,
+        )
+
+    @pytest.mark.asyncio
+    async def test_lookup_error_falls_back_to_keyboard(self, linked_bot):
+        from src.feedback_flow import reason_prompt_buttons
+        linked_bot.prompt_vote_callback.side_effect = RuntimeError("db down")
+        update, _ = self._reply_to(self._prompt(keyboard=reason_prompt_buttons("42", 100)))
+        assert await linked_bot._handle_text_signals(update)
+        assert linked_bot.reason_confirm_callback.await_args.kwargs["message_id"] == 100
+
+    @pytest.mark.asyncio
+    async def test_unprovable_prompt_asks_for_edit_and_stays_unadopted(self, linked_bot):
+        from src.feedback_flow import reason_prompt_buttons
+        update, msg = self._reply_to(self._prompt(keyboard=reason_prompt_buttons("42")))  # legacy, no id
+        assert await linked_bot._handle_text_signals(update)
+        linked_bot.reason_confirm_callback.assert_not_awaited()
+        assert "Tap ✏️" in msg.reply_text.await_args.args[0]
+        assert 555 not in linked_bot._reason_prompts and "42" not in linked_bot._item_prompts
