@@ -273,18 +273,57 @@ class DatabaseClient:
         )
         return sig.data[0]["id"] if sig.data else None
 
-    def update_latest_vote_reason(self, item_id: str, reason: str) -> bool:
+    def update_latest_vote_reason(
+        self,
+        item_id: str,
+        reason: str,
+        expect_vote: Optional[str] = None,
+        expect_strength: Optional[int] = None,
+        expect_message_id: Optional[int] = None,
+    ) -> bool:
         """Attach a reason to the most recent vote on an item.
 
+        Each ``expect_*`` given must match that vote, so a reason proposed for
+        an older vote never lands on a newer one. A given message id must
+        match exactly: a row without one (e.g. written by the preference API)
+        is not the vote the Telegram prompt was for.
+
         Returns:
-            True if a vote existed to update.
+            True if a matching vote existed and was updated.
         """
         try:
-            vote_id = self._latest_vote_id(item_id)
-            if vote_id is None:
+            sig = (
+                self.client.table("signals")
+                .select("id,value,strength,telegram_message_id")
+                .eq("item_id", item_id)
+                .eq("kind", "vote")
+                .order("created_at", desc=True)
+                .limit(1)
+                .execute()
+            )
+            if not sig.data:
                 return False
-            self.client.table("signals").update({"reason": reason}).eq("id", vote_id).execute()
-            return True
+            row = sig.data[0]
+            if expect_vote is not None and row.get("value") != expect_vote:
+                return False
+            if expect_strength is not None and (row.get("strength") or 1) != expect_strength:
+                return False
+            if expect_message_id is not None and row.get("telegram_message_id") != expect_message_id:
+                return False
+            res = self.client.table("signals").update({"reason": reason}).eq("id", row["id"]).execute()
+            return bool(res.data)  # empty if the row vanished since the select
+        except Exception as e:
+            logger.error(f"Error updating vote reason: {e}")
+            raise
+
+    def update_vote_reason(self, signal_id: int, reason: str) -> bool:
+        """Attach a reason to one specific vote row. True if it still exists."""
+        try:
+            res = (
+                self.client.table("signals").update({"reason": reason})
+                .eq("id", signal_id).eq("kind", "vote").execute()
+            )
+            return bool(res.data)
         except Exception as e:
             logger.error(f"Error updating vote reason: {e}")
             raise

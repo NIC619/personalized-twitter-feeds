@@ -1,7 +1,9 @@
 """Tests for TelegramCurator."""
 
+import asyncio
 import pytest
 
+from src.bot.feedback import PromptMeta
 from src.telegram_bot import TelegramCurator
 
 
@@ -323,6 +325,30 @@ def _query(data, message_id=100, chat_id=12345):
     return update, query
 
 
+def _gate_vote_flow(bot, result=None):
+    """Control the undo window and the vote write explicitly.
+
+    Returns (grace, entered, release): set ``grace`` to end the undo window;
+    ``entered`` is set once the write starts; set ``release`` to let it
+    finish with ``result`` (returned, or raised if an exception).
+    """
+    grace, entered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def grace_wait(delay):
+        await grace.wait()
+
+    async def write(**kw):
+        entered.set()
+        await release.wait()
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    bot._grace_wait = grace_wait
+    bot.feedback_callback.side_effect = write
+    return grace, entered, release
+
+
 @pytest.fixture
 def vote_bot():
     bot = TelegramCurator(
@@ -330,7 +356,7 @@ def vote_bot():
         chat_id="12345",
         feedback_callback=AsyncMock(),
         reason_callback=AsyncMock(return_value="deep dive on preconfs"),
-        reason_confirm_callback=AsyncMock(),
+        reason_confirm_callback=AsyncMock(return_value=True),
         retract_vote_callback=AsyncMock(),
         note_callback=AsyncMock(),
         lookup_message_callback=AsyncMock(return_value=None),
@@ -486,8 +512,390 @@ class TestVoteButtons:
         ok_update, _ = _query("rsn_ok:42", message_id=555)
         await vote_bot._handle_feedback(ok_update, MagicMock())
 
-        vote_bot.reason_confirm_callback.assert_awaited_once_with("42", "guess")
+        vote_bot.reason_confirm_callback.assert_awaited_once_with(
+            "42", "guess", vote="up", strength=1, message_id=None,
+        )
         assert 555 not in vote_bot._reason_prompts
+
+    @pytest.mark.asyncio
+    async def test_reason_ok_after_restart_reads_prompt_message(self, vote_bot):
+        # No in-memory prompt state: the bot restarted since the prompt was sent
+        ok_update, query = _query("rsn_ok:42", message_id=555)
+        query.message.text = "🔥 Loved because: reality check on quantum rumors?"
+        query.message.reply_to_message = SimpleNamespace(message_id=100)
+        await vote_bot._handle_feedback(ok_update, MagicMock())
+
+        vote_bot.reason_confirm_callback.assert_awaited_once_with(
+            "42", "reality check on quantum rumors", vote="up", strength=2, message_id=100,
+        )
+        text = vote_bot.application.bot.edit_message_text.call_args[1]["text"]
+        assert text.startswith("🔥 ✅")
+        assert "42" not in vote_bot._item_prompts and 555 not in vote_bot._reason_prompts
+
+    @pytest.mark.asyncio
+    async def test_reason_edit_after_restart_accepts_reply(self, vote_bot):
+        edit_update, query = _query("rsn_edit:42", message_id=555)
+        query.message.text = "👍 Liked because: guess?"
+        query.message.reply_to_message = SimpleNamespace(message_id=100)
+        await vote_bot._handle_feedback(edit_update, MagicMock())
+
+        msg = MagicMock()
+        msg.text = "my own words"
+        msg.chat_id = 12345
+        msg.reply_to_message = SimpleNamespace(message_id=555)
+        msg.reply_text = AsyncMock()
+        update = MagicMock(); update.message = msg
+
+        assert await vote_bot._handle_text_signals(update)
+        vote_bot.reason_confirm_callback.assert_awaited_once_with(
+            "42", "my own words", vote="up", strength=1, message_id=100,
+        )
+
+    @pytest.mark.asyncio
+    async def test_adopted_ok_reports_when_vote_gone_or_changed(self, vote_bot):
+        vote_bot.reason_confirm_callback.return_value = False
+        ok_update, query = _query("rsn_ok:42", message_id=555)
+        query.message.text = "👍 Liked because: guess?"
+        query.message.reply_to_message = SimpleNamespace(message_id=100)
+        await vote_bot._handle_feedback(ok_update, MagicMock())
+
+        text = vote_bot.application.bot.edit_message_text.call_args[1]["text"]
+        assert "not saved" in text and "✅" not in text
+
+    @pytest.mark.asyncio
+    async def test_typed_reply_reports_when_vote_gone(self, vote_bot):
+        vote_bot.reason_confirm_callback.return_value = False
+        vote_bot._item_prompts["42"] = (555, "guess")
+        vote_bot._reason_prompts[555] = "42"
+        msg = MagicMock()
+        msg.text = "mine"
+        msg.reply_to_message = SimpleNamespace(message_id=555)
+        msg.reply_text = AsyncMock()
+        update = MagicMock(); update.message = msg
+
+        assert await vote_bot._handle_text_signals(update)
+        assert "not saved" in msg.reply_text.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_old_prompt_after_new_vote_is_rejected(self, vote_bot):
+        # After a restart the user votes again (pending), then taps the old prompt
+        update, _ = _query("vote:42:down:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        await _settle(vote_bot)
+        vote_bot._item_prompts.clear(); vote_bot._reason_prompts.clear()
+        vote_bot._prompt_meta.clear()  # new prompt not yet arrived
+
+        ok_update, query = _query("rsn_ok:42", message_id=900)
+        query.message.text = "👍 Liked because: old guess?"
+        await vote_bot._handle_feedback(ok_update, MagicMock())
+
+        assert "42" not in vote_bot._pending_reasons
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+        assert "changed" in query.edit_message_text.call_args[0][0]
+        vote_bot._pending_feedback["42"]["task"].cancel()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["rsn_ok", "rsn_skip"])
+    async def test_old_keyboard_does_not_touch_tracked_prompt(self, vote_bot, action):
+        vote_bot._item_prompts["42"] = (555, "new guess")
+        vote_bot._reason_prompts[555] = "42"
+
+        update, query = _query(f"{action}:42", message_id=444)
+        query.message.text = "👍 Liked because: old guess?"
+        await vote_bot._handle_feedback(update, MagicMock())
+
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+        vote_bot.application.bot.edit_message_text.assert_not_awaited()
+        assert vote_bot._item_prompts["42"] == (555, "new guess")
+        assert "Outdated" in query.edit_message_text.call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_confirmed_message_is_not_readopted(self, vote_bot):
+        update, query = _query("rsn_ok:42", message_id=555)
+        query.message.text = "🔥 ✅ tuned out because: timing"
+        await vote_bot._handle_feedback(update, MagicMock())
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+        assert "42" not in vote_bot._item_prompts
+
+    @pytest.mark.asyncio
+    async def test_confirm_clears_meta_when_vote_in_memory(self, vote_bot):
+        vote_bot._item_votes["42"] = Vote("up", 1)
+        vote_bot._item_prompts["42"] = (555, "guess")
+        vote_bot._reason_prompts[555] = "42"
+        vote_bot._prompt_meta["42"] = PromptMeta(Vote("up", 1), 100, False)
+        update, _ = _query("rsn_ok:42", message_id=555)
+        await vote_bot._handle_feedback(update, MagicMock())
+        assert "42" not in vote_bot._prompt_meta
+
+    @pytest.mark.asyncio
+    async def test_adopted_without_voted_message_is_not_saved(self, vote_bot):
+        ok_update, query = _query("rsn_ok:42", message_id=555)
+        query.message.text = "👍 Liked because: guess?"
+        query.message.reply_to_message = None
+        await vote_bot._handle_feedback(ok_update, MagicMock())
+
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+        text = vote_bot.application.bot.edit_message_text.call_args[1]["text"]
+        assert "not saved" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["rsn_ok", "rsn_skip", "rsn_edit"])
+    @pytest.mark.parametrize("voted_again", [False, True])
+    async def test_delayed_callback_on_completed_message_is_ignored(
+        self, vote_bot, action, voted_again,
+    ):
+        if voted_again:
+            vote_bot._item_votes["42"] = Vote("up", 2)
+        update, query = _query(f"{action}:42", message_id=555)
+        query.message.text = "🔥 ✅ tuned out because: timing"
+        await vote_bot._handle_feedback(update, MagicMock())
+
+        query.edit_message_text.assert_not_awaited()
+        vote_bot.application.bot.edit_message_text.assert_not_awaited()
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_save_error_keeps_prompt_for_retry(self, vote_bot):
+        vote_bot.reason_confirm_callback.side_effect = [RuntimeError("db down"), True]
+        vote_bot._item_votes["42"] = Vote("up", 1)
+        vote_bot._item_prompts["42"] = (555, "guess")
+        vote_bot._reason_prompts[555] = "42"
+        vote_bot._prompt_meta["42"] = PromptMeta(Vote("up", 1), 100, False)
+
+        update, query = _query("rsn_ok:42", message_id=555)
+        await vote_bot._handle_feedback(update, MagicMock())
+
+        assert "try again" in query.message.reply_text.call_args[0][0]
+        vote_bot.application.bot.edit_message_text.assert_not_awaited()
+        assert vote_bot._item_prompts["42"] == (555, "guess")
+        assert vote_bot._reason_prompts[555] == "42" and "42" in vote_bot._prompt_meta
+
+        update2, _ = _query("rsn_ok:42", message_id=555)
+        await vote_bot._handle_feedback(update2, MagicMock())
+        text = vote_bot.application.bot.edit_message_text.call_args[1]["text"]
+        assert "✅" in text and "42" not in vote_bot._item_prompts
+
+    @pytest.mark.asyncio
+    async def test_typed_reply_reports_save_error(self, vote_bot):
+        vote_bot.reason_confirm_callback.side_effect = RuntimeError("db down")
+        vote_bot._item_prompts["42"] = (555, "guess")
+        vote_bot._reason_prompts[555] = "42"
+        msg = MagicMock()
+        msg.text = "mine"
+        msg.reply_to_message = SimpleNamespace(message_id=555)
+        msg.reply_text = AsyncMock()
+        update = MagicMock(); update.message = msg
+
+        assert await vote_bot._handle_text_signals(update)
+        assert "Couldn't save" in msg.reply_text.call_args[0][0]
+        assert 555 in vote_bot._reason_prompts
+
+    @pytest.mark.asyncio
+    async def test_confirm_during_vote_write_goes_to_db_after_it(self, vote_bot):
+        grace, entered, release = _gate_vote_flow(vote_bot, result=77)
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        await _settle(vote_bot)
+        task = vote_bot._pending_feedback["42"]["task"]
+        grace.set(); await entered.wait()
+        assert vote_bot._pending_feedback["42"].get("writing")
+
+        ok_update, _ = _query("rsn_ok:42", message_id=555)
+        confirm = asyncio.create_task(vote_bot._handle_feedback(ok_update, MagicMock()))
+        await asyncio.sleep(0)
+        vote_bot.reason_confirm_callback.assert_not_awaited()  # waits for the write
+        release.set()
+        await confirm; await task
+
+        assert "42" not in vote_bot._pending_reasons
+        vote_bot.reason_confirm_callback.assert_awaited_once_with(
+            "42", "deep dive on preconfs", signal_id=77,
+        )
+        assert vote_bot.feedback_callback.await_args.kwargs["notes"] is None
+
+    @pytest.mark.asyncio
+    async def test_undo_during_vote_write_is_too_late(self, vote_bot):
+        grace, entered, release = _gate_vote_flow(vote_bot, result=77)
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        task = vote_bot._pending_feedback["42"]["task"]
+        grace.set(); await entered.wait()
+
+        undo_update, _ = _query("undo:42")
+        await vote_bot._handle_feedback(undo_update, MagicMock())
+        assert not task.cancelled()
+        release.set()
+        await task
+
+    @pytest.mark.asyncio
+    async def test_live_reason_targets_the_inserted_row(self, vote_bot):
+        grace, _, release = _gate_vote_flow(vote_bot, result=77)
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        await _settle(vote_bot)
+        task = vote_bot._pending_feedback["42"]["task"]
+        grace.set(); release.set()
+        await task
+
+        ok_update, _ = _query("rsn_ok:42", message_id=555)
+        await vote_bot._handle_feedback(ok_update, MagicMock())
+        vote_bot.reason_confirm_callback.assert_awaited_once_with(
+            "42", "deep dive on preconfs", signal_id=77,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("result", [RuntimeError("insert failed"), None])
+    async def test_live_reason_never_falls_back_to_latest_row(self, vote_bot, result):
+        # Insert failed, or succeeded without returning a row id
+        vote_bot._item_votes["99"] = Vote("up", 1)  # unrelated, keeps the dict non-empty
+        grace, _, release = _gate_vote_flow(vote_bot, result=result)
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        await _settle(vote_bot)
+        task = vote_bot._pending_feedback["42"]["task"]
+        if result is None:
+            grace.set(); release.set(); await task
+            ok_update, _ = _query("rsn_ok:42", message_id=555)
+            await vote_bot._handle_feedback(ok_update, MagicMock())
+            text = vote_bot.application.bot.edit_message_text.call_args[1]["text"]
+            assert "not saved" in text
+        else:
+            grace.set(); release.set(); await task
+            # The failed vote took its prompt with it
+            assert "42" not in vote_bot._item_prompts
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_failed_insert_restores_vote_buttons_and_reports(self, vote_bot):
+        grace, _, release = _gate_vote_flow(vote_bot, result=RuntimeError("insert failed"))
+        update, q = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        await _settle(vote_bot)
+        task = vote_bot._pending_feedback["42"]["task"]
+        grace.set(); release.set(); await task
+
+        assert "42" not in vote_bot._item_votes
+        markup = vote_bot.application.bot.edit_message_reply_markup.call_args[1]["reply_markup"]
+        data = [b.callback_data for row in markup.inline_keyboard for b in row]
+        assert "vote:42:up:1" in data
+        assert "Couldn't save that vote" in vote_bot.application.bot.send_message.call_args[1]["text"]
+        vote_bot.application.bot.delete_message.assert_awaited()  # its reason prompt
+
+    @pytest.mark.asyncio
+    async def test_reaction_vote_failure_reports(self, vote_bot):
+        vote_bot.feedback_callback.side_effect = RuntimeError("insert failed")
+        await vote_bot._record_vote("42", Vote("up", 1), 100, source="reaction", grace=False)
+        await _settle(vote_bot)
+        assert "42" not in vote_bot._item_votes
+        vote_bot.reason_callback.assert_not_awaited()
+        assert "Couldn't save that vote" in vote_bot.application.bot.send_message.call_args[1]["text"]
+
+    @pytest.mark.asyncio
+    async def test_staged_reason_is_retracted_when_vote_insert_fails(self, vote_bot):
+        grace, _, release = _gate_vote_flow(vote_bot, result=RuntimeError("insert failed"))
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        await _settle(vote_bot)
+        ok_update, _ = _query("rsn_ok:42", message_id=555)
+        await vote_bot._handle_feedback(ok_update, MagicMock())  # staged in the undo window
+        assert vote_bot.application.bot.edit_message_text.call_args[1]["text"].startswith("👍 ✅")
+
+        task = vote_bot._pending_feedback["42"]["task"]
+        grace.set(); release.set(); await task
+        edits = [c[1]["text"] for c in vote_bot.application.bot.edit_message_text.call_args_list]
+        assert any("didn't save" in t for t in edits)
+        assert vote_bot.feedback_callback.await_args.kwargs["notes"] == "deep dive on preconfs"
+
+    @pytest.mark.asyncio
+    async def test_undo_deletes_staged_reason_prompt(self, vote_bot):
+        _gate_vote_flow(vote_bot, result=77)
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        await _settle(vote_bot)
+        ok_update, _ = _query("rsn_ok:42", message_id=555)
+        await vote_bot._handle_feedback(ok_update, MagicMock())  # staged, shows ✅
+
+        undo_update, _ = _query("undo:42")
+        await vote_bot._handle_feedback(undo_update, MagicMock())
+        vote_bot.application.bot.delete_message.assert_awaited_with(chat_id="12345", message_id=555)
+        assert "42" not in vote_bot._staged_prompts and "42" not in vote_bot._pending_reasons
+
+    @pytest.mark.asyncio
+    async def test_typed_reason_in_undo_window_is_acknowledged_as_pending(self, vote_bot):
+        _gate_vote_flow(vote_bot, result=77)
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        await _settle(vote_bot)
+        msg = MagicMock()
+        msg.text = "mine"
+        msg.reply_to_message = SimpleNamespace(message_id=555)
+        msg.reply_text = AsyncMock()
+        u = MagicMock(); u.message = msg
+        assert await vote_bot._handle_text_signals(u)
+        assert "undo window" in msg.reply_text.call_args[0][0]
+        vote_bot._pending_feedback["42"]["task"].cancel()
+
+    @pytest.mark.asyncio
+    async def test_prompt_discarded_in_flight_is_closed(self, vote_bot):
+        sent = asyncio.Event()
+        async def send(**kw):
+            # Vote undone while the prompt is being sent
+            vote_bot._item_votes.pop("42", None)
+            return SimpleNamespace(message_id=556)
+        vote_bot.application.bot.send_message = AsyncMock(side_effect=send)
+        vote_bot._item_votes["42"] = Vote("up", 1)
+        await vote_bot._propose_reason("42", Vote("up", 1), 100)
+        assert 556 in vote_bot._closed_prompts
+
+        ok_update, q = _query("rsn_ok:42", message_id=556)
+        q.message.text = "👍 Liked because: deep dive on preconfs?"
+        q.message.reply_to_message = SimpleNamespace(message_id=100)
+        await vote_bot._handle_feedback(ok_update, MagicMock())
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_queued_ok_after_skip_does_not_reopen(self, vote_bot):
+        open_text = "👍 Liked because: guess?"
+        skip_update, q1 = _query("rsn_skip:42", message_id=555)
+        q1.message.text = open_text
+        q1.message.reply_to_message = SimpleNamespace(message_id=100)
+        await vote_bot._handle_feedback(skip_update, MagicMock())
+
+        # A ✅ queued before the skip landed still carries the open text
+        ok_update, q2 = _query("rsn_ok:42", message_id=555)
+        q2.message.text = open_text
+        q2.message.reply_to_message = SimpleNamespace(message_id=100)
+        await vote_bot._handle_feedback(ok_update, MagicMock())
+
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+        q2.edit_message_text.assert_not_awaited()
+        assert "42" not in vote_bot._item_prompts
+
+    @pytest.mark.asyncio
+    async def test_late_undo_removes_the_button(self, vote_bot):
+        grace, entered, release = _gate_vote_flow(vote_bot, result=77)
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        task = vote_bot._pending_feedback["42"]["task"]
+        grace.set(); await entered.wait()
+
+        undo_update, q = _query("undo:42")
+        await vote_bot._handle_feedback(undo_update, MagicMock())
+        rows = q.edit_message_reply_markup.call_args[1]["reply_markup"].inline_keyboard
+        assert not any(b.callback_data.startswith("undo:") for row in rows for b in row)
+        release.set()
+        await task
+
+    @pytest.mark.asyncio
+    async def test_await_vote_write_propagates_our_cancellation(self, vote_bot):
+        from src.bot.feedback import FeedbackMixin
+        child = asyncio.create_task(asyncio.sleep(10))
+        waiter = asyncio.create_task(FeedbackMixin._await_vote_write(child))
+        await asyncio.sleep(0)
+        child.cancel()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
 
     @pytest.mark.asyncio
     async def test_reason_edit_then_typed_reply(self, vote_bot):
@@ -507,7 +915,7 @@ class TestVoteButtons:
         consumed = await vote_bot._handle_text_signals(update)
 
         assert consumed
-        vote_bot.reason_confirm_callback.assert_awaited_once_with(
+        assert vote_bot.reason_confirm_callback.await_args.args == (
             "42", "because it quantifies L1 inclusion delay"
         )
 

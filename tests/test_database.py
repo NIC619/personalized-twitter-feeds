@@ -158,6 +158,34 @@ class TestSignals:
         db.client.table.return_value.update.assert_called_once_with({"reason": "r"})
         db.client.table.return_value.update.return_value.eq.assert_called_once_with("id", 9)
 
+    @pytest.mark.parametrize("expect,ok", [
+        ({"expect_vote": "up", "expect_strength": 2, "expect_message_id": 7}, True),
+        ({"expect_vote": "down"}, False),
+        ({"expect_vote": "up", "expect_strength": 1}, False),
+        ({"expect_message_id": 8}, False),
+    ])
+    def test_update_latest_vote_reason_checks_expected_vote(self, db, expect, ok):
+        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value
+        chain.execute.return_value = MagicMock(data=[
+            {"id": 9, "value": "up", "strength": 2, "telegram_message_id": 7}
+        ])
+        assert db.update_latest_vote_reason("1", "r", **expect) is ok
+        assert db.client.table.return_value.update.called is ok
+
+    def test_update_latest_vote_reason_rejects_row_without_message_id(self, db):
+        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value
+        chain.execute.return_value = MagicMock(data=[
+            {"id": 9, "value": "up", "strength": 1, "telegram_message_id": None}
+        ])
+        assert db.update_latest_vote_reason("1", "r", expect_message_id=7) is False
+        db.client.table.return_value.update.assert_not_called()
+
+    def test_update_latest_vote_reason_false_when_no_row_updated(self, db):
+        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value
+        chain.execute.return_value = MagicMock(data=[{"id": 9, "value": "up", "strength": 1}])
+        db.client.table.return_value.update.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
+        assert db.update_latest_vote_reason("1", "r") is False
+
 
 # --- toggle_favorite ---
 

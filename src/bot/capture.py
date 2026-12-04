@@ -77,8 +77,15 @@ class CaptureMixin:
         # message after tapping ✏️ is a new instruction, not the reason.
         if replied_id is not None and replied_id in self._reason_prompts:
             item_id = self._reason_prompts[replied_id]
-            await self._confirm_reason(item_id, text)
-            await message.reply_text("✅ Reason saved.")
+            status = await self._confirm_reason(item_id, text)
+            if status == "saved":
+                await message.reply_text("✅ Reason saved.")
+            elif status == "pending":
+                await message.reply_text("✅ Reason noted; it's saved with your vote once the undo window closes.")
+            elif status == "error":
+                await message.reply_text("⚠️ Couldn't save the reason. Reply to the original prompt again to retry.")
+            else:
+                await message.reply_text("⌛ That vote changed or was removed; reason not saved.")
             return True
 
         # 2. Reply to a sent item → note

@@ -196,6 +196,14 @@ class TestRunDailyCuration:
 
 class TestFeedbackHandler:
     @pytest.mark.asyncio
+    async def test_returns_inserted_row_id(self):
+        db = MagicMock()
+        db.save_signal.return_value = {"id": 77}
+        assert await feedback_handler(
+            db=db, item_id="1", vote="up", telegram_message_id=7,
+        ) == 77
+
+    @pytest.mark.asyncio
     async def test_writes_vote_signal(self):
         db = MagicMock()
 
@@ -219,14 +227,15 @@ class TestFeedbackHandler:
         assert kwargs["strength"] == 2 and kwargs["source"] == "reaction"
 
     @pytest.mark.asyncio
-    async def test_error_does_not_raise(self, mock_embedding_manager):
+    async def test_insert_error_raises_and_skips_embedding(self, mock_embedding_manager):
         db = MagicMock()
         db.save_signal.side_effect = Exception("DB error")
 
-        await feedback_handler(
-            db=db, item_id="123", vote="up", telegram_message_id=42,
-            embedding_manager=mock_embedding_manager,
-        )
+        with pytest.raises(Exception, match="DB error"):
+            await feedback_handler(
+                db=db, item_id="123", vote="up", telegram_message_id=42,
+                embedding_manager=mock_embedding_manager,
+            )
         # No embedding attempted when the vote itself failed
         mock_embedding_manager.generate_embedding.assert_not_called()
 

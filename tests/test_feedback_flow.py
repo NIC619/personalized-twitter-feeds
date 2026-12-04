@@ -186,3 +186,20 @@ class TestSkip:
         assert vote_from_reaction_set([SimpleNamespace(emoji="🤷")]) == Vote("skip", 1)
         # 👍 beats 😐 on the same message? No: equal strength, first wins, so 😐 is a real vote
         assert vote_label(Vote("skip", 1)) == "😐"
+
+
+def test_parse_reason_prompt_roundtrip():
+    from src.feedback_flow import parse_reason_prompt, reason_prompt_text
+    for vote in (Vote("up", 1), Vote("up", 2), Vote("down", 1)):
+        text = reason_prompt_text(vote, "a because: b")
+        assert parse_reason_prompt(text.replace("<i>", "").replace("</i>", "")) == (vote, "a because: b")
+    assert parse_reason_prompt("✏️ Reply to this message with your reason.") is None
+    assert parse_reason_prompt(None) is None
+    # completed / skipped prompts must not parse as fresh ones
+    assert parse_reason_prompt("🔥 ✅ tuned out because: timing") is None
+    assert parse_reason_prompt("🔥 ✅ tuned out because: timing?") is None
+    assert parse_reason_prompt("👍 (no reason)") is None
+    # a proposal that itself ends in "?" keeps it
+    assert parse_reason_prompt("👍 Liked because: R&D < 5 because: why??") == (
+        Vote("up", 1), "R&D < 5 because: why?"
+    )
