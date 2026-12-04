@@ -8,6 +8,7 @@ import asyncio
 import html
 import logging
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -29,6 +30,7 @@ from src.content import (
 )
 from src.feedback_flow import (
     Vote,
+    parse_reason_prompt,
     parse_vote_callback,
     quoted_item_id,
     reason_done_text,
@@ -43,6 +45,17 @@ from src.feedback_flow import (
 from src.webhook_server import redirect_url
 
 logger = logging.getLogger(__name__)
+
+_CLOSED_PROMPTS_KEPT = 1000
+
+
+@dataclass
+class PromptMeta:
+    """Which vote a reason prompt belongs to."""
+    vote: Vote
+    voted_message_id: Optional[int]  # the item message that was voted on
+    adopted: bool  # recovered from the message text after a restart
+    generation: Optional[int] = None  # live prompts: the vote generation it was proposed for
 
 
 class FeedbackMixin:
@@ -86,10 +99,31 @@ class FeedbackMixin:
         # Reason prompt: "rsn_ok|rsn_edit|rsn_skip:{item_id}"
         elif data.startswith(("rsn_ok:", "rsn_edit:", "rsn_skip:")):
             action, _, item_id = data.partition(":")
+            msg_id = getattr(query.message, "message_id", None)
             prompt = self._item_prompts.get(item_id)
+            if prompt is None or prompt[0] != msg_id:
+                # Not the prompt this process tracks. Act only if the message
+                # still reads as an open prompt: a delayed callback on a
+                # completed or inaccessible message is left alone.
+                if msg_id in self._closed_prompts or self._parse_prompt_message(query.message) is None:
+                    return
+                if prompt is not None:
+                    # An older prompt's keyboard: a newer prompt owns this item now
+                    await self._expire_reason_prompt(query, "⌛ Outdated prompt; use the newer one.")
+                    return
+                if action != "rsn_skip" and item_id in self._item_votes:
+                    # Voted again since this (pre-restart) prompt was sent
+                    await self._expire_reason_prompt(query, "⌛ This vote changed; reason not saved.")
+                    return
+                prompt = self._adopt_reason_prompt(item_id, query.message)
+                if prompt is None:
+                    return
             if action == "rsn_ok":
-                if prompt:
-                    await self._confirm_reason(item_id, prompt[1])
+                if await self._confirm_reason(item_id, prompt[1]) == "error":
+                    try:
+                        await query.message.reply_text("⚠️ Couldn't save the reason. Tap ✅ to try again.")
+                    except Exception:
+                        pass
             elif action == "rsn_edit":
                 try:
                     await query.edit_message_text(
@@ -99,8 +133,10 @@ class FeedbackMixin:
                     pass
             else:  # skip
                 self._item_prompts.pop(item_id, None)
-                self._reason_prompts.pop(query.message.message_id, None)
-                vote = self._item_votes.get(item_id)
+                self._reason_prompts.pop(msg_id, None)
+                self._mark_prompt_closed(msg_id)
+                meta = self._prompt_meta.pop(item_id, None)
+                vote = meta.vote if meta else self._item_votes.get(item_id)
                 try:
                     await query.edit_message_text(
                         f"{vote_label(vote) if vote else '✔'} (no reason)", parse_mode="HTML",
@@ -120,8 +156,16 @@ class FeedbackMixin:
         # Handle undo: "undo:{item_id}"
         elif data.startswith("undo:"):
             _, _, item_id = data.partition(":")
-            if item_id not in self._pending_feedback:
+            pending = self._pending_feedback.get(item_id)
+            if pending is None or pending.get("writing"):
                 logger.info(f"Undo too late: item={item_id}, already saved")
+                vote = self._item_votes.get(item_id)
+                if vote is not None:
+                    # The undo window closed: take the dead button away
+                    await self._set_keyboard(
+                        query.message.message_id,
+                        voted_buttons(item_id, vote, undo=False), query=query,
+                    )
                 return
             await self._cancel_vote(item_id, restore_keyboard=False)
             self._item_votes.pop(item_id, None)
@@ -341,13 +385,20 @@ class FeedbackMixin:
             # The user already said why: the save carries it, no proposal.
             self._pending_reasons[item_id] = reason
 
-        async def _save(delay: float):
+        async def _save(delay: float) -> bool:
+            """Write the vote. Returns True if the insert failed."""
             if delay:
-                await asyncio.sleep(delay)
+                await self._grace_wait(delay)
+            entry = self._pending_feedback.get(item_id)
+            if entry is not None:
+                # Past the undo window: reasons confirmed from now on go to the
+                # DB after this write instead of into the notes snapshot.
+                entry["writing"] = True
             notes = self._pending_reasons.pop(item_id, None)
+            signal_id, write_failed = None, False
             if self.feedback_callback:
                 try:
-                    await self.feedback_callback(
+                    signal_id = await self.feedback_callback(
                         item_id=item_id,
                         vote=vote.vote,
                         telegram_message_id=message_id,
@@ -361,15 +412,29 @@ class FeedbackMixin:
                     )
                 except Exception as e:
                     logger.error(f"Error recording feedback: {e}")
+                    signal_id, write_failed = None, True
+            if not isinstance(signal_id, int) or isinstance(signal_id, bool):
+                signal_id = None
+            # The row this vote created, so its reason prompt writes to
+            # exactly this row (or knows there is none).
+            self._vote_signals[item_id] = (generation, signal_id, write_failed)
+            staged = self._staged_prompts.pop(item_id, None)
+            if staged is not None and notes and write_failed:
+                await self._edit_prompt(
+                    staged, "⚠️ This vote didn't save, so neither did its reason. Please vote again.",
+                )
             self._pending_feedback.pop(item_id, None)
-            if grace:
+            if write_failed:
+                await self._vote_failed(item_id, message_id, generation)
+            elif grace:
                 await self._set_keyboard(message_id, voted_buttons(item_id, vote, undo=False))
+            return write_failed
 
         if grace:
             task = asyncio.create_task(_save(VOTE_GRACE_SECONDS))
             self._pending_feedback[item_id] = {"task": task, "message_id": message_id}
-        else:
-            await _save(0)
+        elif await _save(0):
+            return  # not saved: nothing to propose a reason for
 
         if reason or vote.vote == "skip":
             # A skip is "not for me", nothing to explain.
@@ -377,6 +442,29 @@ class FeedbackMixin:
         # Proposals call the model (seconds). Run them off the update
         # handler so an Undo tapped meanwhile is processed in time.
         self._background(self._propose_reason(item_id, vote, message_id, generation))
+
+    async def _vote_failed(self, item_id: str, message_id: int, generation: int) -> None:
+        """The vote insert failed: forget the vote, drop its reason prompt,
+        give the vote buttons back and say so."""
+        if self._vote_generation.get(item_id) != generation:
+            return  # a newer vote already took over
+        self._item_votes.pop(item_id, None)
+        await self._remove_reason_prompt(item_id)
+        await self._set_keyboard(
+            message_id, self._make_tweet_buttons(item_id, self._tweet_authors.get(item_id)),
+        )
+        try:
+            await self.application.bot.send_message(
+                chat_id=self.chat_id,
+                text="⚠️ Couldn't save that vote. Please vote again.",
+                reply_to_message_id=message_id,
+            )
+        except Exception as e:
+            logger.warning(f"Could not report failed vote for {item_id}: {e}")
+
+    async def _grace_wait(self, delay: float) -> None:
+        """The undo window. A method so tests can end it deterministically."""
+        await asyncio.sleep(delay)
 
     def _background(self, coro) -> asyncio.Task:
         """Run ``coro`` as a tracked background task."""
@@ -442,6 +530,7 @@ class FeedbackMixin:
             return
         if not self._vote_is_current(item_id, generation) or item_id in self._item_prompts:
             # Vote changed while the prompt was in flight, or a newer prompt exists
+            self._mark_prompt_closed(sent.message_id)
             try:
                 await self.application.bot.delete_message(chat_id=self.chat_id, message_id=sent.message_id)
             except Exception:
@@ -449,37 +538,153 @@ class FeedbackMixin:
             return
         self._reason_prompts[sent.message_id] = item_id
         self._item_prompts[item_id] = (sent.message_id, proposal)
+        self._prompt_meta[item_id] = PromptMeta(vote, message_id, False, generation)
 
-    async def _confirm_reason(self, item_id: str, reason: str) -> None:
-        """Store a confirmed/typed reason on the item's latest vote."""
+    def _adopt_reason_prompt(self, item_id: str, message) -> Optional[tuple[int, str]]:
+        """Re-register a prompt the bot no longer tracks (e.g. sent before a restart).
+
+        The prompt message itself carries the vote label and the proposal, so
+        ✅ and ✏️ keep working without in-memory state.
+        """
+        parsed = self._parse_prompt_message(message)
+        if not parsed:
+            # Inaccessible, or no longer a prompt (already confirmed/skipped)
+            logger.info(f"Reason prompt for {item_id} not tracked and not parseable")
+            return None
+        vote, proposal = parsed
+        parent = getattr(message, "reply_to_message", None)
+        parent_id = getattr(parent, "message_id", None)
+        prompt = (message.message_id, proposal)
+        self._item_prompts[item_id] = prompt
+        self._reason_prompts[message.message_id] = item_id
+        self._prompt_meta[item_id] = PromptMeta(
+            vote, parent_id if isinstance(parent_id, int) else None, adopted=True,
+        )
+        return prompt
+
+    @staticmethod
+    def _parse_prompt_message(message) -> Optional[tuple[Vote, str]]:
+        text = getattr(message, "text", None) if message is not None else None
+        return parse_reason_prompt(text if isinstance(text, str) else None)
+
+    def _mark_prompt_closed(self, message_id: Optional[int]) -> None:
+        """Remember a closed prompt so a callback queued before it closed
+        (still carrying the open text) can't recover and reopen it."""
+        if message_id is None:
+            return
+        self._closed_prompts[message_id] = None
+        while len(self._closed_prompts) > _CLOSED_PROMPTS_KEPT:
+            self._closed_prompts.pop(next(iter(self._closed_prompts)))
+
+    async def _edit_prompt(self, message_id: int, text: str) -> None:
+        try:
+            await self.application.bot.edit_message_text(
+                chat_id=self.chat_id, message_id=message_id, text=text, parse_mode="HTML",
+            )
+        except Exception as e:
+            logger.debug(f"Reason prompt edit skipped: {e}")
+
+    async def _expire_reason_prompt(self, query, text: str) -> None:
+        self._mark_prompt_closed(getattr(query.message, "message_id", None))
+        try:
+            await query.edit_message_text(text)
+        except Exception as e:
+            logger.debug(f"Reason prompt expire skipped: {e}")
+
+    async def _confirm_reason(self, item_id: str, reason: str) -> str:
+        """Store a confirmed/typed reason on the vote its prompt was for.
+
+        Returns "saved" (written), "pending" (rides the vote's pending save;
+        withdrawn if that vote is undone or fails to insert), "stale"
+        (that vote is gone, replaced, unsaved or can't be identified; the
+        prompt says so) or "error" (the write failed; the prompt stays open
+        for a retry).
+        """
         reason = reason.strip()
-        if item_id in self._pending_feedback:
-            # Vote not saved yet (grace period): the save will carry it
-            self._pending_reasons[item_id] = reason
+        meta = self._prompt_meta.get(item_id)
+        if meta is None:
+            meta = PromptMeta(self._item_votes.get(item_id) or Vote("up", 1), None, False)
+        status = "stale"
+        pending = self._pending_feedback.get(item_id)
+        if pending is not None and pending.get("writing"):
+            # The vote write is in flight and has already read its notes:
+            # let it land, then attach the reason to the stored row.
+            await self._await_vote_write(pending["task"])
+            pending = None
+        prompt = self._item_prompts.get(item_id)
+        if pending is not None:
+            # Undo window: the save will carry it. An adopted prompt predates
+            # any vote of this process, so it never feeds a pending save.
+            if not meta.adopted:
+                self._pending_reasons[item_id] = reason
+                if prompt:
+                    self._staged_prompts[item_id] = prompt[0]  # re-edited if the insert fails
+                status = "pending"
+        elif meta.adopted and meta.voted_message_id is None:
+            pass  # recovered without its voted message: can't prove which vote
         elif self.reason_confirm_callback:
-            try:
-                await self.reason_confirm_callback(item_id, reason)
-            except Exception as e:
-                logger.error(f"Error saving reason for {item_id}: {e}")
+            saved_row = self._vote_signals.get(item_id)
+            if not meta.adopted and meta.generation is not None:
+                # A live prompt: only the row its own vote inserted will do.
+                # No id (insert failed or returned nothing) → can't verify.
+                ok_row = (
+                    saved_row is not None and saved_row[0] == meta.generation
+                    and not saved_row[2] and saved_row[1] is not None
+                )
+                kwargs = {"signal_id": saved_row[1]} if ok_row else None
+            else:
+                kwargs = {
+                    "vote": meta.vote.vote,
+                    "strength": meta.vote.strength,
+                    "message_id": meta.voted_message_id,
+                }
+            if kwargs is not None:  # None: the vote's insert failed, nothing to attach to
+                try:
+                    ok = await self.reason_confirm_callback(item_id, reason, **kwargs)
+                    status = "saved" if ok else "stale"
+                except Exception as e:
+                    logger.error(f"Error saving reason for {item_id}: {e}")
+                    return "error"  # keep every prompt map intact for a retry
+        if status == "stale":
+            logger.info(f"Reason for {item_id} not saved: its vote is gone, changed or unverifiable")
+        # Outcome known: clear the prompt state together
+        self._prompt_meta.pop(item_id, None)
         prompt = self._item_prompts.pop(item_id, None)
         if prompt:
             self._reason_prompts.pop(prompt[0], None)
-            vote = self._item_votes.get(item_id) or Vote("up", 1)
-            try:
-                await self.application.bot.edit_message_text(
-                    chat_id=self.chat_id,
-                    message_id=prompt[0],
-                    text=reason_done_text(vote, self._escape_html(reason)),
-                    parse_mode="HTML",
-                )
-            except Exception as e:
-                logger.debug(f"Reason prompt edit skipped: {e}")
+            self._mark_prompt_closed(prompt[0])
+            await self._edit_prompt(
+                prompt[0],
+                reason_done_text(meta.vote, self._escape_html(reason))
+                if status in ("saved", "pending") else "⌛ This vote changed or was removed; reason not saved.",
+            )
+        return status
+
+    @staticmethod
+    async def _await_vote_write(task: asyncio.Task) -> None:
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not task.cancelled() or (current is not None and current.cancelling()):
+                raise  # we were cancelled, not (only) the write
+        except Exception:
+            pass  # the save logs its own failure; the DB check decides
 
     async def _remove_reason_prompt(self, item_id: str) -> None:
+        self._prompt_meta.pop(item_id, None)
+        staged = self._staged_prompts.pop(item_id, None)
+        if staged is not None:
+            # Its reason rode the vote being cancelled: take the ✅ away
+            try:
+                await self.application.bot.delete_message(chat_id=self.chat_id, message_id=staged)
+            except Exception as e:
+                logger.debug(f"Staged prompt delete skipped: {e}")
         prompt = self._item_prompts.pop(item_id, None)
         if not prompt:
             return
         self._reason_prompts.pop(prompt[0], None)
+        self._mark_prompt_closed(prompt[0])
         try:
             await self.application.bot.delete_message(
                 chat_id=self.chat_id, message_id=prompt[0],

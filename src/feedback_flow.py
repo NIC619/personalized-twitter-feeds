@@ -168,3 +168,29 @@ def reason_prompt_buttons(item_id: str) -> InlineKeyboardMarkup:
 
 def reason_done_text(vote: Vote, reason: str) -> str:
     return f"{vote_label(vote)} ✅ <i>{reason}</i>"
+
+
+# Exact headings reason_prompt_text emits, mapped back to their vote.
+_PROMPT_HEADINGS = {
+    f"{STRONG_LABEL} Loved": Vote("up", 2),
+    f"{UP_LABEL} Liked": Vote("up", 1),
+    f"{DOWN_LABEL} Skipped": Vote("down", 1),
+}
+
+
+def parse_reason_prompt(text: Optional[str]) -> Optional[tuple[Vote, str]]:
+    """Recover (vote, proposal) from a reason prompt's plain text.
+
+    Inverse of ``reason_prompt_text`` as Telegram returns it (HTML stripped),
+    so a prompt sent before a restart can still be confirmed.
+    Only an exact prompt matches: a recognised heading and the final "?".
+    A completed ("🔥 ✅ …"), skipped or ✏️ message returns None.
+    """
+    if not text or not text.endswith("?"):
+        return None
+    head, sep, proposal = text.partition(" because: ")
+    vote = _PROMPT_HEADINGS.get(head)
+    proposal = proposal[:-1].strip()
+    if not sep or vote is None or not proposal:
+        return None
+    return vote, proposal

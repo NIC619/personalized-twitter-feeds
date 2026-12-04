@@ -104,7 +104,10 @@ class TelegramCurator(
             capture_url_callback: Async function(url) → item dict (fetched, scored, saved) or None
             capture_text_callback: Async function(text, origin) → item dict or None
             reason_callback: Async function(item_id, vote, strength) → proposed reason text or None
-            reason_confirm_callback: Async function(item_id, reason) → None
+            reason_confirm_callback: Async function(item_id, reason, *, signal_id=None,
+                vote=None, strength=None, message_id=None) → bool. signal_id names
+                the exact vote row; otherwise the latest vote must match the rest.
+                True if that vote got the reason
             retract_vote_callback: Async function(item_id) → None (reaction removed)
             note_callback: Async function(item_id, text, telegram_message_id) → None
             open_callback: Async function(item_id) → destination URL or None; records the open
@@ -152,6 +155,10 @@ class TelegramCurator(
         self._reason_prompts: dict[int, str] = {}  # proposal message_id → item_id
         self._item_prompts: dict[str, tuple[int, str]] = {}  # item_id → (prompt msg id, proposal)
         self._pending_reasons: dict[str, str] = {}  # item_id → reason confirmed before save
+        self._prompt_meta: dict[str, "PromptMeta"] = {}  # item_id → which vote its prompt is for
+        self._vote_signals: dict[str, tuple[int, Optional[int], bool]] = {}  # item_id → (generation, inserted row id, insert failed)
+        self._staged_prompts: dict[str, int] = {}  # item_id → prompt msg whose reason rides the pending save
+        self._closed_prompts: dict[int, None] = {}  # recently closed prompt msg ids (insertion-ordered)
         self._feed_list: dict[str, list[dict]] = {}  # chat_id → feeds shown by /feed list
         self._blockword_list: dict[str, list[str]] = {}  # chat_id → keyword list shown
         self._tasks: set[asyncio.Task] = set()  # background tasks (reason proposals)

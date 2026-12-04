@@ -784,7 +784,7 @@ async def feedback_handler(
     embedding_manager: Optional[EmbeddingManager] = None,
     strength: int = 1,
     source: str = "button",
-) -> None:
+) -> Optional[int]:
     """Handle a vote from Telegram (button, reaction or /like).
 
     Appends a vote signal and embeds the item for future neighbour lookups.
@@ -798,9 +798,15 @@ async def feedback_handler(
         embedding_manager: Optional EmbeddingManager to embed voted item
         strength: 1 normal, 2 strong (🔥)
         source: 'button' | 'reaction' | 'like_cmd'
+
+    Returns:
+        The inserted vote row's id (None if the insert returned no row).
+
+    Raises:
+        Whatever the insert raised, so the caller knows the vote wasn't saved.
     """
     try:
-        db.save_signal(
+        row = db.save_signal(
             item_id=item_id,
             kind="vote",
             value=vote,
@@ -815,7 +821,8 @@ async def feedback_handler(
         )
     except Exception as e:
         logger.error(f"Error saving vote: {e}")
-        return
+        raise
+    signal_id = row.get("id") if isinstance(row, dict) else None
 
     # Embed the item for RAG (skip if already embedded)
     if embedding_manager and embedding_manager.enabled:
@@ -829,3 +836,4 @@ async def feedback_handler(
                         logger.info(f"Embedded voted item {item_id} for RAG")
         except Exception as e:
             logger.warning(f"Failed to embed voted item {item_id}: {e}")
+    return signal_id
