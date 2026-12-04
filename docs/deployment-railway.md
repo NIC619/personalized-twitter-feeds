@@ -67,6 +67,11 @@ idempotent. Phase 3 (`2026-10-31_phase3_items.sql`) creates `items`, `signals`,
 `item_embeddings`, `preference_profiles` and copies the legacy tables into them;
 the code only reads the new tables from that version on. Phase 4 (`2026-10-31_phase4_feeds.sql`) adds the `feeds` table.
 
+`2026-12-05_reason_prompt_link.sql` adds `signals.prompt_message_id`, which ties
+each reason prompt to its exact vote row so ✅ / ✏️ / replies work after a
+restart. Order doesn't matter: until it runs, the link write and lookup fail
+quietly (logged) and recovery uses the older keyboard-based matching.
+
 ## Operational notes
 
 ### Logs
