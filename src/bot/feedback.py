@@ -76,6 +76,7 @@ class Recovery(NamedTuple):
 
 
 _VOTE_CHANGED = "⌛ This vote changed; reason not saved."
+_LINK_ATTEMPTS = 3
 _RETRY_TEXT = "⚠️ Couldn't check that prompt right now. Try again in a moment."
 
 
@@ -593,11 +594,29 @@ class FeedbackMixin:
         if prompt[0] in self._linked_prompts:
             return
         self._linked_prompts.add(prompt[0])
-        try:
-            await self.link_prompt_callback(signal_id, prompt[0])
-        except Exception as e:
-            # Recovery falls back to the voted message id in the keyboard
-            logger.warning(f"Could not link reason prompt for {item_id}: {e}")
+        # A few retries while this process still knows the exact row: without
+        # the link the prompt can't be recovered after a restart. Off the
+        # caller's path (the vote save and the prompt send don't wait).
+        self._background(self._write_link(item_id, signal_id, prompt[0]))
+
+    async def _write_link(self, item_id: str, signal_id: int, prompt_id: int) -> bool:
+        for attempt in range(_LINK_ATTEMPTS):
+            try:
+                await self.link_prompt_callback(signal_id, prompt_id)
+                return True
+            except Exception as e:
+                if attempt + 1 == _LINK_ATTEMPTS:
+                    logger.warning(
+                        f"Could not link reason prompt for {item_id} after "
+                        f"{_LINK_ATTEMPTS} attempts (not recoverable after a restart): {e}"
+                    )
+                    return False
+                await self._link_retry_wait(attempt)
+        return False
+
+    async def _link_retry_wait(self, attempt: int) -> None:
+        """Backoff between link attempts. A method so tests can skip it."""
+        await asyncio.sleep(0.5 * 2 ** attempt)
 
     async def _recover_prompt(
         self, item_id: Optional[str], message, voted_message_id: Optional[int] = None,
@@ -630,7 +649,7 @@ class FeedbackMixin:
         elif voted_message_id is not None and self.prompt_vote_callback:
             # A linking-era prompt without its link: the row was deleted (vote
             # retracted/undone) or the link never written. Don't guess.
-            return Recovery("expired", text="⌛ This vote changed or was removed; reason not saved.",
+            return Recovery("expired", text="⌛ Couldn't recover this reason prompt; reason not saved.",
                             item_id=item_id)
         elif voted_message_id is None and not reply_parent:
             return Recovery("unprovable", item_id=item_id)
@@ -741,9 +760,13 @@ class FeedbackMixin:
                     self._staged_prompts[item_id] = prompt[0]  # re-edited if the insert fails
                 status = "pending"
         elif meta.adopted and meta.signal_id is not None and self.reason_confirm_callback:
-            # Recovered through the DB link: exactly the row it was for
+            # Recovered through the DB link: exactly the row it was for, and
+            # only while it is still the item's latest vote (checked at write
+            # time: a newer vote may have come from elsewhere since adoption).
             try:
-                ok = await self.reason_confirm_callback(item_id, reason, signal_id=meta.signal_id)
+                ok = await self.reason_confirm_callback(
+                    item_id, reason, signal_id=meta.signal_id, require_latest=True,
+                )
                 status = "saved" if ok else "stale"
             except Exception as e:
                 logger.error(f"Error saving reason for {item_id}: {e}")

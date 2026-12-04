@@ -224,10 +224,13 @@ def init_components(settings, num_tweets=None, hours=None):
     async def on_reason_confirm(
         item_id: str, reason: str, signal_id: int | None = None,
         vote: str | None = None, strength: int | None = None,
-        message_id: int | None = None,
+        message_id: int | None = None, require_latest: bool = False,
     ) -> bool:
         if signal_id is not None:
-            return await asyncio.to_thread(db.update_vote_reason, signal_id, reason)
+            return await asyncio.to_thread(
+                db.update_vote_reason, signal_id, reason,
+                latest_for=item_id if require_latest else None,
+            )
         return await asyncio.to_thread(
             db.update_latest_vote_reason, item_id, reason,
             expect_vote=vote, expect_strength=strength, expect_message_id=message_id,

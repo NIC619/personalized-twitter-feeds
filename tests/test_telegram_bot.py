@@ -1856,7 +1856,7 @@ class TestPromptVoteLink:
         update, msg = self._reply_to(self._prompt(keyboard=None))  # no keyboard needed
         assert await linked_bot._handle_text_signals(update)
         linked_bot.prompt_vote_callback.assert_awaited_once_with(555)
-        linked_bot.reason_confirm_callback.assert_awaited_once_with("42", "my own words", signal_id=7)
+        linked_bot.reason_confirm_callback.assert_awaited_once_with("42", "my own words", signal_id=7, require_latest=True)
         msg.reply_text.assert_awaited_once_with("✅ Reason saved.")
 
     @pytest.mark.asyncio
@@ -1866,7 +1866,7 @@ class TestPromptVoteLink:
         query.message.text = self._prompt(edit=False).text
         query.message.reply_to_message = SimpleNamespace(message_id=100)
         await linked_bot._handle_feedback(update, MagicMock())
-        linked_bot.reason_confirm_callback.assert_awaited_once_with("42", "guess", signal_id=7)
+        linked_bot.reason_confirm_callback.assert_awaited_once_with("42", "guess", signal_id=7, require_latest=True)
 
     @pytest.mark.asyncio
     async def test_link_for_other_item_is_ignored(self, linked_bot):
@@ -1884,7 +1884,7 @@ class TestPromptVoteLink:
         update, msg = self._reply_to(self._prompt(keyboard=reason_prompt_buttons("42", 100)))
         assert await linked_bot._handle_text_signals(update)
         linked_bot.reason_confirm_callback.assert_not_awaited()
-        assert "changed or was removed" in msg.reply_text.await_args.args[0]
+        assert "Couldn't recover this reason prompt" in msg.reply_text.await_args.args[0]
 
     @pytest.mark.asyncio
     async def test_lookup_error_is_retryable_not_a_fallback(self, linked_bot):
@@ -1900,7 +1900,7 @@ class TestPromptVoteLink:
         linked_bot.prompt_vote_callback.return_value = {"id": 7, "item_id": "42", "is_latest": True}
         update, _ = self._reply_to(self._prompt(keyboard=reason_prompt_buttons("42", 100)))
         assert await linked_bot._handle_text_signals(update)
-        linked_bot.reason_confirm_callback.assert_awaited_once_with("42", "my own words", signal_id=7)
+        linked_bot.reason_confirm_callback.assert_awaited_once_with("42", "my own words", signal_id=7, require_latest=True)
 
     @pytest.mark.asyncio
     async def test_button_lookup_error_keeps_prompt_open(self, linked_bot):
@@ -1947,3 +1947,64 @@ class TestPromptVoteLink:
         linked_bot.reason_confirm_callback.assert_not_awaited()
         assert "Tap ✏️" in msg.reply_text.await_args.args[0]
         assert 555 not in linked_bot._reason_prompts and "42" not in linked_bot._item_prompts
+
+
+class TestLinkedReasonStaysCurrent:
+    @pytest.fixture
+    def linked_bot(self, vote_bot):
+        vote_bot.link_prompt_callback = AsyncMock()
+        vote_bot.prompt_vote_callback = AsyncMock(
+            return_value={"id": 9, "item_id": "42", "is_latest": True}
+        )
+        vote_bot._link_retry_wait = AsyncMock()
+        return vote_bot
+
+    @pytest.mark.asyncio
+    async def test_newer_vote_after_edit_rejects_reason(self, linked_bot):
+        # Codex: ✏️ adopts (vote 9 is latest), then vote 10 arrives from the
+        # MCP server, then the reply. The write is conditional at write time.
+        from src.feedback_flow import Vote, reason_prompt_text
+        update, query = _query("rsn_edit:42:100", message_id=555)
+        query.message.text = reason_prompt_text(Vote("up", 1), "guess").replace("<i>", "").replace("</i>", "")
+        await linked_bot._handle_feedback(update, MagicMock())
+        assert linked_bot._prompt_meta["42"].signal_id == 9
+
+        linked_bot.reason_confirm_callback.return_value = False  # DB: 9 is no longer latest
+        msg = MagicMock(); msg.text = "mine"; msg.chat_id = 12345
+        msg.reply_to_message = SimpleNamespace(message_id=555); msg.reply_text = AsyncMock()
+        reply = MagicMock(); reply.message = msg
+        assert await linked_bot._handle_text_signals(reply)
+        linked_bot.reason_confirm_callback.assert_awaited_once_with(
+            "42", "mine", signal_id=9, require_latest=True,
+        )
+        assert "changed or was removed" in msg.reply_text.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_link_write_retried_then_succeeds(self, linked_bot):
+        linked_bot.link_prompt_callback.side_effect = [RuntimeError("blip"), RuntimeError("blip"), None]
+        assert await linked_bot._write_link("42", 9, 555)
+        assert linked_bot.link_prompt_callback.await_count == 3
+        assert linked_bot._link_retry_wait.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_link_write_gives_up_after_bounded_attempts(self, linked_bot, caplog):
+        linked_bot.link_prompt_callback.side_effect = RuntimeError("down")
+        assert not await linked_bot._write_link("42", 9, 555)
+        assert linked_bot.link_prompt_callback.await_count == 3
+        assert any("after 3 attempts" in r.message for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_link_does_not_block_the_vote_path(self, linked_bot):
+        from src.feedback_flow import Vote
+        gate = asyncio.Event()
+
+        async def slow_link(*a):
+            await gate.wait()
+        linked_bot.link_prompt_callback.side_effect = slow_link
+        linked_bot._item_prompts["42"] = (555, "p")
+        linked_bot._prompt_meta["42"] = PromptMeta(Vote("up", 1), 100, False, 1)
+        linked_bot._vote_signals["42"] = (1, 9, False)
+        await asyncio.wait_for(linked_bot._link_prompt("42"), 0.5)  # returns at once
+        gate.set()
+        await asyncio.gather(*linked_bot._tasks)
+        linked_bot.link_prompt_callback.assert_awaited_once_with(9, 555)

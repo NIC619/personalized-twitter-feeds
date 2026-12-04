@@ -343,9 +343,18 @@ class DatabaseClient:
         row["is_latest"] = self._latest_vote_id(row["item_id"]) == row["id"]
         return row
 
-    def update_vote_reason(self, signal_id: int, reason: str) -> bool:
-        """Attach a reason to one specific vote row. True if it still exists."""
+    def update_vote_reason(
+        self, signal_id: int, reason: str, latest_for: Optional[str] = None,
+    ) -> bool:
+        """Attach a reason to one specific vote row. True if it still exists.
+
+        With ``latest_for`` (an item id) the row must also still be that
+        item's latest vote: a newer vote (from another process, e.g. the MCP
+        server) supersedes the prompt the reason was typed into.
+        """
         try:
+            if latest_for is not None and self._latest_vote_id(latest_for) != signal_id:
+                return False
             res = (
                 self.client.table("signals").update({"reason": reason})
                 .eq("id", signal_id).eq("kind", "vote").execute()

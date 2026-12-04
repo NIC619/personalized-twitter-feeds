@@ -529,3 +529,23 @@ class TestReasonPromptLink:
         db.client.table.side_effect = RuntimeError("down")
         with pytest.raises(RuntimeError):
             db.get_vote_by_prompt(-100, 555)
+
+
+class TestConditionalReasonWrite:
+    def test_refused_when_no_longer_latest(self, db):
+        with patch.object(db, "_latest_vote_id", return_value=10):
+            assert db.update_vote_reason(9, "why", latest_for="42") is False
+        db.client.table.return_value.update.assert_not_called()
+
+    def test_written_when_latest(self, db):
+        q = db.client.table.return_value.update.return_value.eq.return_value.eq.return_value
+        q.execute.return_value = MagicMock(data=[{"id": 9}])
+        with patch.object(db, "_latest_vote_id", return_value=9):
+            assert db.update_vote_reason(9, "why", latest_for="42") is True
+
+    def test_unconditional_by_default(self, db):
+        q = db.client.table.return_value.update.return_value.eq.return_value.eq.return_value
+        q.execute.return_value = MagicMock(data=[{"id": 9}])
+        with patch.object(db, "_latest_vote_id") as latest:
+            assert db.update_vote_reason(9, "why") is True
+        latest.assert_not_called()
