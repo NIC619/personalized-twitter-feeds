@@ -196,11 +196,11 @@ class FeedbackMixin:
                     logger.error(f"Error toggling favorite author: {e}")
 
             label = f"⭐ @{username}" if state == "favorited" else f"⭐ Author"
-            await query.edit_message_reply_markup(
-                reply_markup=self._make_tweet_buttons(
-                    item_id, username, fav_label=label,
-                    **await self._links_for(item_id, query),
-                )
+            links = await self._links_for(item_id, query)
+            await self._set_keyboard(
+                query.message.message_id,
+                lambda: self._current_keyboard(item_id, username, fav_label=label, **links),
+                query=query,
             )
 
         # Handle mute author: "mute:{username}:{item_id}"
@@ -220,11 +220,11 @@ class FeedbackMixin:
                     logger.error(f"Error toggling mute author: {e}")
 
             label = f"🔇 @{username}" if state == "muted" else f"🔇 Mute"
-            await query.edit_message_reply_markup(
-                reply_markup=self._make_tweet_buttons(
-                    item_id, username, mute_label=label,
-                    **await self._links_for(item_id, query),
-                )
+            links = await self._links_for(item_id, query)
+            await self._set_keyboard(
+                query.message.message_id,
+                lambda: self._current_keyboard(item_id, username, mute_label=label, **links),
+                query=query,
             )
 
     def _remember_links(self, tweet: dict) -> tuple[Optional[str], Optional[str]]:
@@ -509,13 +509,16 @@ class FeedbackMixin:
         """Edit a message's keyboard. Edits to one message are serialised, so
         they land in the order they were issued; with ``generation`` the edit
         is dropped if that vote is no longer current by the time it would be
-        sent (a newer vote's keyboard wins)."""
+        sent (a newer vote's keyboard wins). ``markup`` may be a callable,
+        rendered only once it is this edit's turn (from the state then)."""
         entry = self._keyboard_locks.setdefault(message_id, [asyncio.Lock(), 0])
         entry[1] += 1
         try:
             async with entry[0]:
                 if generation is not None and self._vote_generation.get(item_id) != generation:
                     return
+                if callable(markup):
+                    markup = markup()
                 try:
                     if query is not None:
                         await query.edit_message_reply_markup(reply_markup=markup)
@@ -529,6 +532,16 @@ class FeedbackMixin:
             entry[1] -= 1
             if entry[1] == 0:
                 self._keyboard_locks.pop(message_id, None)
+
+    def _current_keyboard(self, item_id: str, username: Optional[str], **labels):
+        """The keyboard the item should show now: its vote (with Undo while
+        the undo window is open) if voted, else the vote/author buttons."""
+        vote = self._item_votes.get(item_id)
+        if vote is not None:
+            pending = self._pending_feedback.get(item_id)
+            undo = pending is not None and not pending.get("writing")
+            return voted_buttons(item_id, vote, undo=undo)
+        return self._make_tweet_buttons(item_id, username, **labels)
 
     def _vote_is_current(self, item_id: str, generation: Optional[int]) -> bool:
         """False once the vote was undone, retracted or re-cast since ``generation``."""

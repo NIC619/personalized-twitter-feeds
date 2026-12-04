@@ -1806,3 +1806,47 @@ class TestKeyboardOrdering:
         await vote_bot._set_keyboard(100, voted_buttons("42", Vote("up", 1), undo=False), item_id="42", generation=1)
         vote_bot.application.bot.edit_message_reply_markup.assert_not_awaited()
         assert vote_bot._keyboard_locks == {}
+
+
+class TestAuthorButtonsOrdered:
+    @pytest.mark.asyncio
+    async def test_favorite_edit_waits_for_inflight_vote_edit_and_renders_current_state(self, vote_bot):
+        # Codex: old post-save edit held open, favorite edit completes, old
+        # edit lands last. Now the favorite edit queues behind it and renders
+        # from the state at its turn.
+        from src.feedback_flow import Vote, voted_buttons
+        vote_bot.favorite_author_callback = AsyncMock(return_value="favorited")
+        landed, entered, release = [], asyncio.Event(), asyncio.Event()
+
+        async def bot_edit(chat_id=None, message_id=None, reply_markup=None):
+            entered.set()
+            await release.wait()
+            landed.append(("old", reply_markup))
+        vote_bot.application.bot.edit_message_reply_markup = AsyncMock(side_effect=bot_edit)
+        vote_bot._item_votes["42"] = Vote("up", 1)
+        vote_bot._vote_generation["42"] = 1
+        old = asyncio.create_task(vote_bot._set_keyboard(
+            100, voted_buttons("42", Vote("up", 1), undo=False), item_id="42", generation=1,
+        ))
+        await asyncio.wait_for(entered.wait(), 1)
+
+        update, query = _query("fav:alice:42", message_id=100)
+        query.edit_message_reply_markup = AsyncMock(
+            side_effect=lambda reply_markup=None: landed.append(("fav", reply_markup))
+        )
+        fav = asyncio.create_task(vote_bot._handle_feedback(update, MagicMock()))
+        await asyncio.sleep(0.01)
+        assert landed == []  # queued behind the in-flight edit
+        release.set()
+        await asyncio.gather(old, fav)
+        assert [who for who, _ in landed] == ["old", "fav"]
+        final = [b.text for row in landed[-1][1].inline_keyboard for b in row]
+        assert final == ["👍"]  # voted: the vote keyboard, not a stale unvoted one
+
+    @pytest.mark.asyncio
+    async def test_mute_on_unvoted_item_shows_label(self, vote_bot):
+        vote_bot.mute_author_callback = AsyncMock(return_value="muted")
+        update, query = _query("mute:bob:7", message_id=200)
+        await vote_bot._handle_feedback(update, MagicMock())
+        markup = query.edit_message_reply_markup.call_args.kwargs["reply_markup"]
+        assert any("🔇 @bob" == b.text for row in markup.inline_keyboard for b in row)
