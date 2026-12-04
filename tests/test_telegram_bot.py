@@ -1764,3 +1764,33 @@ class TestOwnerGateDispatch:
             "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "👍"}],
         }})
         assert calls == expected
+
+
+class TestOwnerUserInGroup:
+    @staticmethod
+    def _update(chat_id, user_id):
+        upd = MagicMock()
+        upd.effective_chat = SimpleNamespace(id=chat_id)
+        upd.effective_user = SimpleNamespace(id=user_id) if user_id is not None else None
+        return upd
+
+    def test_group_without_owner_admits_members(self):
+        bot = TelegramCurator(bot_token="fake:token", chat_id="-100")
+        assert bot._is_owner_update(self._update(-100, 5))
+
+    def test_group_with_owner_admits_only_owner(self):
+        bot = TelegramCurator(bot_token="fake:token", chat_id="-100", owner_id="7")
+        assert bot._is_owner_update(self._update(-100, 7))
+        assert not bot._is_owner_update(self._update(-100, 5))
+        assert not bot._is_owner_update(self._update(-100, None))  # anonymous reaction
+        assert not bot._is_owner_update(self._update(-200, 7))  # owner, wrong chat
+
+    def test_group_without_owner_warns(self, caplog):
+        TelegramCurator(bot_token="fake:token", chat_id="-100")
+        assert any("TELEGRAM_OWNER_ID is unset" in r.message for r in caplog.records)
+
+    def test_member_rejection_stops_dispatch(self):
+        from telegram.ext import ApplicationHandlerStop
+        bot = TelegramCurator(bot_token="fake:token", chat_id="-100", owner_id="7")
+        with pytest.raises(ApplicationHandlerStop):
+            asyncio.run(bot._gate_owner(self._update(-100, 5), None))

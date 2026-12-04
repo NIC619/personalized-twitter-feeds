@@ -26,6 +26,7 @@ This project deploys as a single always-on **Web** service on Railway. One proce
 | `ANTHROPIC_API_KEY` | console.anthropic.com |
 | `TELEGRAM_BOT_TOKEN` | @BotFather |
 | `TELEGRAM_CHAT_ID` | your Telegram chat id |
+| `TELEGRAM_OWNER_ID` | only if `TELEGRAM_CHAT_ID` is a group: your user id, so other members can't command or vote. Not needed for a private chat. |
 | `SUPABASE_URL` | Supabase project settings |
 | `SUPABASE_KEY` | Supabase project settings (anon key) |
 | `OPENAI_API_KEY` | *Optional.* Required only if `RAG_ENABLED=true`. |
@@ -57,7 +58,7 @@ There are two separate timezone concerns — keep them in mind:
 Recommended: set **both** to the same value to avoid confusion.
 
 ### Access control
-- The bot only acts on updates from `TELEGRAM_CHAT_ID`. Commands, button taps, replies and reactions from any other chat are dropped before any handler runs (logged once per chat as `Ignoring updates from unauthorized chat …`).
+- The bot only acts on updates from `TELEGRAM_CHAT_ID`. Commands, button taps, replies and reactions from any other chat are dropped before any handler runs (logged once per chat as `Ignoring updates from unauthorized chat …`). In a group chat, set `TELEGRAM_OWNER_ID` so only you can act; without it any member can (the bot warns at startup).
 - The webhook lives at `/telegram`. Telegram proves each request with the `X-Telegram-Bot-Api-Secret-Token` header; the secret is derived from `TELEGRAM_BOT_TOKEN`, so there is nothing extra to configure and rotating the token rotates it too. Requests without it get `403`. Deploys before December 2026 used the bot token as the URL path, which ends up in access logs: if any such log could have been read by someone else, rotate the token in @BotFather.
 
 ### Reactions

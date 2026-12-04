@@ -80,6 +80,7 @@ class TelegramCurator(
         mark_sent_callback: Optional[Callable] = None,
         meh_callback: Optional[Callable] = None,
         redirect_base_url: Optional[str] = None,
+        owner_id: Optional[str] = None,
     ):
         """Initialize Telegram bot.
 
@@ -119,9 +120,17 @@ class TelegramCurator(
             mark_sent_callback: Async function(item_id, telegram_message_id) → None; persists
                 the message id for items sent outside the daily digest
             redirect_base_url: Public base URL for /r/<item_id> tracking links (None = direct links)
+            owner_id: User id allowed to act when ``chat_id`` is a group (None:
+                anyone in the chat; fine for the usual private chat)
         """
         self.bot_token = bot_token
         self.chat_id = chat_id
+        self.owner_id = owner_id
+        if owner_id is None and str(chat_id).startswith("-"):
+            logger.warning(
+                "TELEGRAM_CHAT_ID is a group and TELEGRAM_OWNER_ID is unset: "
+                "every member of the group can command and vote."
+            )
         self.feedback_callback = feedback_callback
         self.favorite_author_callback = favorite_author_callback
         self.mute_author_callback = mute_author_callback
@@ -329,9 +338,15 @@ class TelegramCurator(
         logger.info("Handlers set up")
 
     def _is_owner_update(self, update: Update) -> bool:
-        """True if the update comes from the configured chat."""
+        """True if the update comes from the configured chat (and, when
+        ``owner_id`` is set, from that user; anonymous senders fail)."""
         chat = update.effective_chat
-        return chat is not None and str(chat.id) == str(self.chat_id)
+        if chat is None or str(chat.id) != str(self.chat_id):
+            return False
+        if self.owner_id is None:
+            return True
+        user = update.effective_user
+        return user is not None and str(user.id) == str(self.owner_id)
 
     async def _gate_owner(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -340,8 +355,10 @@ class TelegramCurator(
         learns nothing about the bot."""
         if self._is_owner_update(update):
             return
-        chat = update.effective_chat
+        chat, user = update.effective_chat, update.effective_user
         key = str(chat.id) if chat else "<none>"
+        if chat is not None and str(chat.id) == str(self.chat_id):
+            key = f"{key} user {user.id if user else '<anonymous>'}"
         if key not in self._rejected_chats:
             self._rejected_chats.add(key)
             logger.warning(f"Ignoring updates from unauthorized chat {key}")
