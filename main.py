@@ -269,52 +269,56 @@ def init_components(settings, num_tweets=None, hours=None):
 
     # Create favorite author callback (toggle: muted→default, default→favorite)
     async def on_favorite_author(username: str) -> str:
-        return db.toggle_favorite(username)
+        return await asyncio.to_thread(db.toggle_favorite, username)
 
     # Create mute author callback (toggle: favorite→default, default→muted)
     async def on_mute_author(username: str) -> str:
-        return db.toggle_mute(username)
+        return await asyncio.to_thread(db.toggle_mute, username)
 
     # Create stats callback
     async def on_stats() -> list[dict]:
-        return db.get_author_stats()
+        return await asyncio.to_thread(db.get_author_stats)
 
     # Create list starred callback
     async def on_list_starred() -> list[str]:
-        return db.get_favorite_authors()
+        return await asyncio.to_thread(db.get_favorite_authors)
 
     # Create like tweet callback.
     # Runs the blocking Twitter HTTP call in a worker thread so a slow/hung
     # request can't freeze the Telegram bot's event loop.
     async def on_like_tweet(item_id: str) -> dict | None:
-        tweet = db.get_item(item_id)
-        if tweet:
+        def _like():
+            tweet = db.get_item(item_id)
+            if tweet:
+                return tweet
+            tweet = twitter.fetch_tweet(item_id)
+            if not tweet:
+                return None
+            # A retweet link normalizes to the ORIGINAL's id. If that original is
+            # already stored (possibly scored), keep the stored row: the upsert
+            # would wipe filter_score/filter_reason/domain.
+            if tweet["item_id"] != item_id:
+                existing = db.get_item(tweet["item_id"])
+                if existing:
+                    return existing
+            db.save_items([tweet])
             return tweet
-        tweet = await asyncio.to_thread(twitter.fetch_tweet, item_id)
-        if not tweet:
-            return None
-        # A retweet link normalizes to the ORIGINAL's id. If that original is
-        # already stored (possibly scored), keep the stored row: the upsert
-        # would wipe filter_score/filter_reason/domain.
-        if tweet["item_id"] != item_id:
-            existing = db.get_item(tweet["item_id"])
-            if existing:
-                return existing
-        db.save_items([tweet])
-        return tweet
+        return await asyncio.to_thread(_like)
 
     # Create thread callback
     async def on_fetch_thread(item_id: str) -> list[dict] | None:
-        tweets = await asyncio.to_thread(twitter.fetch_thread, item_id)
-        if not tweets:
+        def _thread():
+            tweets = twitter.fetch_thread(item_id)
+            if not tweets:
+                return tweets
+            # Only insert tweets we don't have yet: the upsert would wipe the
+            # score/reason/domain of any already-stored (scored) tweet.
+            known = db.get_items([t["item_id"] for t in tweets])
+            new = [t for t in tweets if t["item_id"] not in known]
+            if new:
+                db.save_items(new)
             return tweets
-        # Only insert tweets we don't have yet: the upsert would wipe the
-        # score/reason/domain of any already-stored (scored) tweet.
-        known = db.get_items([t["item_id"] for t in tweets])
-        new = [t for t in tweets if t["item_id"] not in known]
-        if new:
-            db.save_items(new)
-        return tweets
+        return await asyncio.to_thread(_thread)
 
     # Initialize blog + feed fetchers
     blog_fetcher = BlogFetcher()
@@ -425,13 +429,13 @@ def init_components(settings, num_tweets=None, hours=None):
 
     # Blocked keyword callbacks
     async def on_add_blocked_keyword(keyword: str) -> dict:
-        return db.save_blocked_keyword(keyword)
+        return await asyncio.to_thread(db.save_blocked_keyword, keyword)
 
     async def on_list_blocked_keywords() -> list[str]:
-        return db.get_blocked_keywords()
+        return await asyncio.to_thread(db.get_blocked_keywords)
 
     async def on_remove_blocked_keyword(keyword: str) -> None:
-        db.remove_blocked_keyword(keyword)
+        await asyncio.to_thread(db.remove_blocked_keyword, keyword)
 
     # Initialize Telegram bot
     telegram = TelegramCurator(

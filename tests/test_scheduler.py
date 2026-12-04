@@ -552,7 +552,10 @@ class TestResendUnsent:
         items = [{"item_id": "1", "author_username": "a", "text": "t", "raw_data": {}},
                  {"item_id": "2", "author_username": "b", "text": "u", "raw_data": {}}]
         curator.db.get_unsent_filtered.return_value = items
-        curator.telegram.send_daily_digest = AsyncMock(return_value=[(items[0], 11), (items[1], None)])
+        async def digest(groups, on_sent=None, **kw):
+            await on_sent(items[0], 11)
+            return [(items[0], 11), (items[1], None)]
+        curator.telegram.send_daily_digest = AsyncMock(side_effect=digest)
         assert await curator.resend_unsent(hours=24) == 1
         curator.db.get_unsent_filtered.assert_called_once_with(hours=24)
         curator.db.mark_item_sent.assert_called_once_with("1", 11)
@@ -891,3 +894,94 @@ class TestMeh:
         curator.telegram.send_digest_footer = AsyncMock()
         await curator.run_daily_curation()
         curator.telegram.send_digest_footer.assert_not_awaited()
+
+
+# --- event loop stays free; deliveries recorded one by one ---
+
+class TestCurationOffLoop:
+    @staticmethod
+    def _setup(curator, n=3):
+        tweets = [{"item_id": str(i), "author_username": f"a{i}", "text": "t"} for i in range(n)]
+        curator.twitter.fetch_user_tweets.return_value = []
+        curator.db.get_favorite_authors.return_value = []
+        curator.db.get_muted_authors.return_value = []
+        curator.db.get_blocked_keywords.return_value = []
+        curator.claude.filter_tweets.side_effect = lambda items, **kw: [
+            dict(t, filter_score=90) for t in items
+        ]
+        return tweets
+
+    @pytest.mark.asyncio
+    async def test_blocking_fetch_does_not_block_the_loop(self, curator):
+        import asyncio
+        import threading
+        tweets = self._setup(curator)
+        release = threading.Event()
+        fetch_threads = []
+
+        def slow_fetch(**kw):
+            fetch_threads.append(threading.get_ident())
+            assert release.wait(5), "loop never got to release the fetch"
+            return tweets
+        curator.twitter.fetch_timeline.side_effect = slow_fetch
+
+        async def digest(groups, on_sent=None, **kw):
+            return []
+        curator.telegram.send_daily_digest.side_effect = digest
+
+        run = asyncio.create_task(curator.run_daily_curation())
+        # While the fetch blocks, the loop still runs other coroutines.
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if fetch_threads:
+                break
+        assert fetch_threads and fetch_threads[0] != threading.get_ident()
+        assert not run.done()
+        release.set()
+        stats = await asyncio.wait_for(run, 5)
+        assert stats["filtered"] == 3
+
+    @pytest.mark.asyncio
+    async def test_each_delivery_marked_before_a_later_failure(self, curator):
+        tweets = self._setup(curator)
+        curator.twitter.fetch_timeline.return_value = tweets
+
+        async def digest(groups, on_sent=None, **kw):
+            flat = [t for g in groups for t in g]
+            await on_sent(flat[0], 100)
+            await on_sent(flat[1], 101)
+            raise RuntimeError("Telegram died mid-batch")
+        curator.telegram.send_daily_digest.side_effect = digest
+
+        stats = await curator.run_daily_curation()
+
+        marked = [c.args for c in curator.db.mark_item_sent.call_args_list]
+        assert len(marked) == 2 and {m[1] for m in marked} == {100, 101}
+        assert any("Telegram died" in e for e in stats["errors"])
+
+    @pytest.mark.asyncio
+    async def test_mark_failure_is_logged_not_raised(self, curator):
+        curator.db.mark_item_sent.side_effect = RuntimeError("db down")
+        await curator._mark_sent({"item_id": "x"}, 1)  # no raise
+
+    @pytest.mark.asyncio
+    async def test_sent_counts_only_delivered(self, curator):
+        tweets = self._setup(curator)
+        curator.twitter.fetch_timeline.return_value = tweets
+
+        async def digest(groups, on_sent=None, **kw):
+            flat = [t for g in groups for t in g]
+            return [(flat[0], 1), (flat[1], None), (flat[2], 3)]
+        curator.telegram.send_daily_digest.side_effect = digest
+        stats = await curator.run_daily_curation()
+        assert stats["sent"] == 2
+
+
+@pytest.mark.asyncio
+async def test_feedback_handler_persists_off_loop():
+    import threading
+    db = MagicMock()
+    seen = []
+    db.save_signal.side_effect = lambda **kw: seen.append(threading.get_ident()) or {"id": 9}
+    assert await feedback_handler(db, "i", "up", 1) == 9
+    assert seen and seen[0] != threading.get_ident()

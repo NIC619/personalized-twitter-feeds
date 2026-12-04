@@ -1660,3 +1660,50 @@ class TestParentTweetVote:
         kwargs = vote_bot.application.bot.send_message.call_args[1]
         assert "┃ The original proposal" in kwargs["text"]
         assert kwargs["reply_markup"].inline_keyboard[-1][0].callback_data == "qt:3"
+
+
+class TestDigestDelivery:
+    @pytest.mark.asyncio
+    async def test_on_sent_fires_per_item_before_next_send(self, vote_bot, sample_tweet):
+        from unittest.mock import AsyncMock
+        order = []
+        vote_bot.application.bot.send_message = AsyncMock(
+            side_effect=lambda **kw: order.append("send") or SimpleNamespace(message_id=len(order))
+        )
+
+        async def on_sent(item, mid):
+            order.append(("sent", item["item_id"]))
+        a = dict(sample_tweet, item_id="a", content_type="blog_post", title="A", url="https://e.com/a")
+        b = dict(sample_tweet, item_id="b", content_type="blog_post", title="B", url="https://e.com/b")
+        await vote_bot.send_daily_digest([[a], [b]], delay_seconds=0, on_sent=on_sent)
+        # intro, a, mark a, b, mark b
+        assert order == ["send", "send", ("sent", "a"), "send", ("sent", "b")]
+
+    @pytest.mark.asyncio
+    async def test_header_failure_does_not_abort(self, vote_bot, sample_tweet):
+        from unittest.mock import AsyncMock
+        calls = {"n": 0}
+
+        async def send(**kw):
+            calls["n"] += 1
+            if "Daily Tweet Digest" in kw["text"] or "Thread" in kw["text"] or "Conversation" in kw["text"]:
+                raise RuntimeError("header rejected")
+            return SimpleNamespace(message_id=calls["n"])
+        vote_bot.application.bot.send_message = AsyncMock(side_effect=send)
+        seen = []
+
+        async def on_sent(item, mid):
+            seen.append(item["item_id"])
+        a = dict(sample_tweet, item_id="a", content_type="blog_post", title="A", url="https://e.com/a")
+        b = dict(sample_tweet, item_id="b", content_type="blog_post", title="B", url="https://e.com/b")
+        results = await vote_bot.send_daily_digest([[a, b]], delay_seconds=0, on_sent=on_sent)
+        assert seen == ["a", "b"] and all(m for _, m in results)
+
+    @pytest.mark.asyncio
+    async def test_on_sent_error_does_not_abort(self, vote_bot, sample_tweet):
+        async def on_sent(item, mid):
+            raise RuntimeError("db down")
+        a = dict(sample_tweet, item_id="a", content_type="blog_post", title="A", url="https://e.com/a")
+        b = dict(sample_tweet, item_id="b", content_type="blog_post", title="B", url="https://e.com/b")
+        results = await vote_bot.send_daily_digest([[a], [b]], delay_seconds=0, on_sent=on_sent)
+        assert [m for _, m in results] == [555, 555]
