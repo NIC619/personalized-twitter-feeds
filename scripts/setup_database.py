@@ -308,9 +308,10 @@ DECLARE
     r record;
     leaks text := '';
     table_privs text := 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER';
+    -- Every table/view the app has created (the sequences they own count too).
     app_relations text[] := ARRAY['items', 'signals', 'item_embeddings', 'preference_profiles',
                                   'feeds', 'x_users', 'blocked_keywords', 'error_log',
-                                  'favorite_authors', 'muted_authors'];
+                                  'favorite_authors', 'muted_authors', 'item_votes'];
     app_routines text[] := ARRAY['match_voted_items', 'set_vote_reason_if_latest'];
 BEGIN
     IF current_setting('server_version_num')::int >= 170000 THEN
@@ -319,6 +320,10 @@ BEGIN
     FOR r IN
         SELECT format('%s %s', CASE WHEN c.relkind = 'S' THEN 'sequence' ELSE 'relation' END, c.relname) AS what,
                c.relname = ANY(app_relations)
+                 OR EXISTS (SELECT 1 FROM pg_depend d JOIN pg_class t ON t.oid = d.refobjid
+                            WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+                              AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')
+                              AND t.relnamespace = c.relnamespace AND t.relname = ANY(app_relations))
                  OR (pg_has_role(current_user, c.relowner, 'USAGE')
                      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
                                      AND d.objid = c.oid AND d.deptype = 'e')) AS ours,
