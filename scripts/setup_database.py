@@ -234,15 +234,18 @@ BEGIN
     END LOOP;
 END $$;
 
--- 3. Table, view and sequence grants: none for the public roles; explicit
---    for the backend (newer projects no longer grant service_role by default).
-REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated;
-REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon, authenticated;
+-- 3. Table, view and sequence grants: none for the public roles (PUBLIC
+--    included: a grant to PUBLIC reaches anon too); explicit for the backend
+--    (newer projects no longer grant service_role by default).
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO service_role;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
 
--- 4. Our own RPCs (match_voted_items and any legacy ones): not callable by
---    the public roles. Extension functions (pgvector) are left alone.
+-- 4. Our own routines (match_voted_items and any legacy functions or
+--    procedures): not callable by the public roles. ON ROUTINE covers
+--    functions, procedures and aggregates alike. Extension functions
+--    (pgvector) are left alone.
 DO $$
 DECLARE r record;
 BEGIN
@@ -256,15 +259,20 @@ BEGIN
               WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'
           )
     LOOP
-        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, anon, authenticated', r.sig);
-        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', r.sig);
+        EXECUTE format('REVOKE EXECUTE ON ROUTINE %s FROM PUBLIC, anon, authenticated', r.sig);
+        EXECUTE format('GRANT EXECUTE ON ROUTINE %s TO service_role', r.sig);
     END LOOP;
 END $$;
 
--- 5. Future objects created from the SQL editor (role postgres) follow suit.
-ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM anon, authenticated;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM anon, authenticated;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC, anon, authenticated;
+-- 5. Future objects created by the role running this (postgres in the SQL
+--    editor) follow suit. PostgreSQL grants EXECUTE on every new function to
+--    PUBLIC by a global default that a schema-scoped rule cannot remove, so
+--    that one is revoked globally (no IN SCHEMA); service_role gets EXECUTE
+--    back in public below.
+ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM anon, authenticated;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO service_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO service_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO service_role;
