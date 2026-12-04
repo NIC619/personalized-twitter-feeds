@@ -600,13 +600,18 @@ class TestInbox:
                 raise RuntimeError("extraction failed")
             return {"title": mail["subject"], "entries": 2, "items": [good, bad]}
         newsletter.from_email.side_effect = from_email
-        telegram.send_issue_digest = AsyncMock(return_value=[(good, 501)])
+        async def issue(title, items, total, on_sent=None):
+            await on_sent(good, 501)
+            return [(good, 501)]
+        telegram.send_issue_digest = AsyncMock(side_effect=issue)
         curator = self._curator(components, mailbox, newsletter)
 
         summary = await curator.process_inbox()
 
         assert summary == {"emails": 1, "entries": 2, "sent": 1}
-        telegram.send_issue_digest.assert_awaited_once_with("ETH Daily #7", [good], total=2)
+        telegram.send_issue_digest.assert_awaited_once_with(
+            "ETH Daily #7", [good], total=2, on_sent=curator._mark_sent,
+        )
         mailbox.fetch_unseen.assert_called_once_with(5)
         mailbox.acknowledge.assert_called_once_with("7")  # the failed one stays unseen
         db.mark_item_sent.assert_called_once_with("n1", 501)
@@ -632,7 +637,9 @@ class TestInbox:
         newsletter.from_email.return_value = {"title": "Issue", "entries": 2, "items": [a_sent, b]}
         telegram.send_issue_digest = AsyncMock(return_value=[(b, 2)])
         await curator.process_inbox()
-        telegram.send_issue_digest.assert_awaited_once_with("Issue", [b], total=2)
+        telegram.send_issue_digest.assert_awaited_once_with(
+            "Issue", [b], total=2, on_sent=curator._mark_sent,
+        )
         mailbox.acknowledge.assert_called_once_with("9")
 
     @pytest.mark.asyncio

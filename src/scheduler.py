@@ -475,9 +475,8 @@ class DailyCurator:
                 if pending:
                     sent_pairs = await self.telegram.send_issue_digest(
                         result["title"], pending, total=result["entries"],
+                        on_sent=self._mark_sent,
                     )
-                    for item, msg_id in sent_pairs:
-                        await self._mark_sent(item, msg_id)
                     summary["sent"] += len(sent_pairs)
                     if len(sent_pairs) < len(pending):
                         logger.warning(

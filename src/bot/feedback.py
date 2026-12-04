@@ -474,9 +474,17 @@ class FeedbackMixin:
         return task
 
     async def _cancel_vote(self, item_id: str, restore_keyboard: bool = True) -> None:
-        """Cancel a pending (unsaved) vote and clean up its reason prompt."""
+        """Cancel a pending (unsaved) vote and clean up its reason prompt.
+
+        A vote whose write already started is not cancelled: the insert runs
+        in a worker thread and would commit anyway, untracked. Wait for it
+        instead, so whatever follows (a retraction, a new vote) sees its row.
+        """
         pending = self._pending_feedback.pop(item_id, None)
-        if pending:
+        if pending and pending.get("writing"):
+            await self._await_vote_write(pending["task"])
+            pending = None  # saved (or failed): nothing to restore
+        elif pending:
             pending["task"].cancel()
         self._pending_reasons.pop(item_id, None)
         await self._remove_reason_prompt(item_id)

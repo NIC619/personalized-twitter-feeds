@@ -1707,3 +1707,59 @@ class TestDigestDelivery:
         b = dict(sample_tweet, item_id="b", content_type="blog_post", title="B", url="https://e.com/b")
         results = await vote_bot.send_daily_digest([[a], [b]], delay_seconds=0, on_sent=on_sent)
         assert [m for _, m in results] == [555, 555]
+
+
+class TestCancelDuringWrite:
+    """A vote whose insert already started is waited for, never cancelled:
+    the worker thread would commit it anyway, untracked."""
+
+    @pytest.mark.asyncio
+    async def test_reaction_retract_waits_for_inflight_write(self, vote_bot):
+        from src.feedback_flow import Vote
+        entered, release = asyncio.Event(), asyncio.Event()
+        order = []
+
+        async def slow_insert(**kw):
+            entered.set()
+            await release.wait()
+            order.append("insert")
+            return 7
+        vote_bot.feedback_callback = AsyncMock(side_effect=slow_insert)
+
+        async def retract(item_id):
+            order.append("retract")
+        vote_bot.retract_vote_callback = AsyncMock(side_effect=retract)
+        vote_bot._grace_wait = AsyncMock()  # undo window ends at once
+
+        await vote_bot._record_vote("42", Vote("up", 1), 100, source="button", grace=True)
+        await asyncio.wait_for(entered.wait(), 1)
+        task = vote_bot._pending_feedback["42"]["task"]
+
+        mr = SimpleNamespace(
+            chat=SimpleNamespace(id=12345), message_id=100,
+            new_reaction=[], old_reaction=[SimpleNamespace(type="emoji", emoji="👍")],
+        )
+        vote_bot._item_for_message = AsyncMock(return_value="42")
+        update = MagicMock(); update.message_reaction = mr
+        handler = asyncio.create_task(vote_bot._handle_reaction(update, MagicMock()))
+        await asyncio.sleep(0.01)
+        assert not task.cancelled() and order == []
+        release.set()
+        await asyncio.wait_for(handler, 1)
+        assert order == ["insert", "retract"]
+        assert not task.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_cancel_in_undo_window_still_cancels(self, vote_bot):
+        from src.feedback_flow import Vote
+        gate = asyncio.Event()
+
+        async def wait(delay):
+            await gate.wait()
+        vote_bot._grace_wait = wait
+        await vote_bot._record_vote("42", Vote("up", 1), 100, source="button", grace=True)
+        task = vote_bot._pending_feedback["42"]["task"]
+        await vote_bot._cancel_vote("42")
+        await asyncio.sleep(0)
+        assert task.cancelled()
+        vote_bot.feedback_callback.assert_not_awaited()

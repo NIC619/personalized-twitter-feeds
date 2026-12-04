@@ -119,21 +119,31 @@ class FeedsMixin:
         self._message_items[sent.message_id] = item["item_id"]
         return sent.message_id
 
-    async def _send_scored_items(self, items: list[dict]) -> list[tuple[dict, int]]:
-        """Send on-demand scored items (newsletter, inbox); persist message ids."""
+    async def _send_scored_items(
+        self, items: list[dict], on_sent=None,
+    ) -> list[tuple[dict, int]]:
+        """Send on-demand scored items (newsletter, inbox); persist message ids
+        item by item, through ``on_sent(item, message_id)`` when given."""
         sent: list[tuple[dict, int]] = []
         for i, item in enumerate(items, 1):
             self._tweet_authors[item["item_id"]] = item.get("author_username")
             msg_id = await self._send_item(item, position=(i, len(items)))
             if msg_id:
                 sent.append((item, msg_id))
-                await self._remember_sent(item["item_id"], msg_id)
+                if on_sent:
+                    self._message_items[msg_id] = item["item_id"]
+                    try:
+                        await on_sent(item, msg_id)
+                    except Exception as e:
+                        logger.warning(f"Recording delivery of {item['item_id']} failed: {e}")
+                else:
+                    await self._remember_sent(item["item_id"], msg_id)
             if msg_id and i < len(items):
                 await asyncio.sleep(0.5)
         return sent
 
     async def send_issue_digest(
-        self, title: str, items: list[dict], total: int,
+        self, title: str, items: list[dict], total: int, on_sent=None,
     ) -> list[tuple[dict, int]]:
         """One newsletter issue: a header line, then its items above threshold."""
         if not self.application:
@@ -146,7 +156,7 @@ class FeedsMixin:
             )
         except Exception as e:
             logger.error(f"Error sending issue header: {e}")
-        return await self._send_scored_items(items)
+        return await self._send_scored_items(items, on_sent=on_sent)
 
     async def _handle_inbox(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
