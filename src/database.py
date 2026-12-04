@@ -1,5 +1,7 @@
 """Supabase database client: items, signals, embeddings, profiles."""
 
+import base64
+import binascii
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -14,6 +16,26 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def is_public_key(key: str) -> bool:
+    """True for Supabase's public client keys (publishable or legacy anon JWT).
+
+    The schema grants nothing to those (see
+    scripts/migrations/2026-12-05_server_key_only.sql), so using one only
+    yields permission errors later; better to stop at startup.
+    """
+    if key.startswith("sb_publishable_"):
+        return True
+    parts = key.split(".")
+    if len(parts) != 3:
+        return False
+    payload = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+    except (binascii.Error, ValueError):
+        return False
+    return isinstance(claims, dict) and claims.get("role") == "anon"
+
+
 class DatabaseClient:
     """Supabase database client for the preference store."""
 
@@ -22,8 +44,17 @@ class DatabaseClient:
 
         Args:
             url: Supabase project URL
-            key: Supabase anon key
+            key: Supabase secret key (sb_secret_... or legacy service_role JWT)
+
+        Raises:
+            ValueError: ``key`` is a public anon/publishable key.
         """
+        if is_public_key(key):
+            raise ValueError(
+                "SUPABASE_KEY is the public anon/publishable key. Use the "
+                "project's secret key (Project Settings → API Keys → secret, "
+                "or the legacy service_role key)."
+            )
         self.client: Client = create_client(url, key)
         logger.info("Database client initialized")
 

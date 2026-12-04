@@ -27,7 +27,7 @@ This project deploys as a single always-on **Web** service on Railway. One proce
 | `TELEGRAM_BOT_TOKEN` | @BotFather |
 | `TELEGRAM_CHAT_ID` | your Telegram chat id |
 | `SUPABASE_URL` | Supabase project settings |
-| `SUPABASE_KEY` | Supabase project settings (anon key) |
+| `SUPABASE_KEY` | Supabase → Project Settings → API Keys → **secret** key (`sb_secret_...`, or the legacy `service_role` key). Never the anon/publishable key; the app refuses to start with one. |
 | `OPENAI_API_KEY` | *Optional.* Required only if `RAG_ENABLED=true`. |
 | `WEBHOOK_URL` | Public HTTPS base URL of this Railway service (e.g. `https://app.up.railway.app`). Required in production. |
 
@@ -66,6 +66,11 @@ Before deploying a version that needs new tables, run the matching file(s) in
 idempotent. Phase 3 (`2026-10-31_phase3_items.sql`) creates `items`, `signals`,
 `item_embeddings`, `preference_profiles` and copies the legacy tables into them;
 the code only reads the new tables from that version on. Phase 4 (`2026-10-31_phase4_feeds.sql`) adds the `feeds` table.
+
+`2026-12-05_server_key_only.sql` removes all public (anon) access. Run it
+**after** switching `SUPABASE_KEY` to the secret key everywhere (Railway, every
+local `.env` used by scripts or the MCP server) and redeploying; running it
+first takes the bot down until the key is switched.
 
 ## Operational notes
 

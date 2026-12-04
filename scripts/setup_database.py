@@ -3,7 +3,8 @@
 
 Prints the SQL for a FRESH install (items, signals, item_embeddings,
 preference_profiles, authors, keywords, error log). Paste it into the
-Supabase SQL Editor.
+Supabase SQL Editor. The app must use the project's secret
+(service_role) key: the schema grants nothing to the public anon key.
 
 Existing deployments must NOT use this: run the files in
 scripts/migrations/ in date order instead; they copy the legacy
@@ -47,8 +48,6 @@ CREATE INDEX IF NOT EXISTS idx_items_source ON public.items(source);
 CREATE INDEX IF NOT EXISTS idx_items_url ON public.items(url);
 CREATE INDEX IF NOT EXISTS idx_items_scored ON public.items(filter_score) WHERE filter_score IS NOT NULL;
 ALTER TABLE public.items ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS "anon_all" ON public.items;
-CREATE POLICY "anon_all" ON public.items FOR ALL TO anon USING (true) WITH CHECK (true);
 
 -- ------------------------------------------------------------- signals
 CREATE TABLE IF NOT EXISTS public.signals (
@@ -65,8 +64,6 @@ CREATE TABLE IF NOT EXISTS public.signals (
 CREATE INDEX IF NOT EXISTS idx_signals_item ON public.signals(item_id);
 CREATE INDEX IF NOT EXISTS idx_signals_kind_created ON public.signals(kind, created_at DESC);
 ALTER TABLE public.signals ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS "anon_all" ON public.signals;
-CREATE POLICY "anon_all" ON public.signals FOR ALL TO anon USING (true) WITH CHECK (true);
 
 DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'signals_item_fk') THEN
@@ -85,8 +82,6 @@ CREATE TABLE IF NOT EXISTS public.item_embeddings (
 CREATE INDEX IF NOT EXISTS idx_item_embeddings ON public.item_embeddings
     USING ivfflat (embedding vector_cosine_ops) WITH (lists = 100);
 ALTER TABLE public.item_embeddings ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS "anon_all" ON public.item_embeddings;
-CREATE POLICY "anon_all" ON public.item_embeddings FOR ALL TO anon USING (true) WITH CHECK (true);
 
 -- -------------------------------------------------- preference_profiles
 CREATE TABLE IF NOT EXISTS public.preference_profiles (
@@ -100,8 +95,6 @@ CREATE TABLE IF NOT EXISTS public.preference_profiles (
 );
 CREATE INDEX IF NOT EXISTS idx_profiles_domain_version ON public.preference_profiles(domain, version DESC);
 ALTER TABLE public.preference_profiles ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS "anon_all" ON public.preference_profiles;
-CREATE POLICY "anon_all" ON public.preference_profiles FOR ALL TO anon USING (true) WITH CHECK (true);
 
 -- ------------------------------------------------------- similarity RPC
 -- Nearest voted items: each item's latest vote (strength, reason) + similarity.
@@ -167,10 +160,6 @@ CREATE TABLE IF NOT EXISTS public.muted_authors (
 );
 ALTER TABLE public.favorite_authors ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.muted_authors ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS "anon_all" ON public.favorite_authors;
-DROP POLICY IF EXISTS "anon_all" ON public.muted_authors;
-CREATE POLICY "anon_all" ON public.favorite_authors FOR ALL TO anon USING (true) WITH CHECK (true);
-CREATE POLICY "anon_all" ON public.muted_authors FOR ALL TO anon USING (true) WITH CHECK (true);
 
 -- X author cache (id -> handle/name), so fetches skip billed user expansions
 CREATE TABLE IF NOT EXISTS public.x_users (
@@ -182,11 +171,6 @@ CREATE TABLE IF NOT EXISTS public.x_users (
 );
 CREATE INDEX IF NOT EXISTS idx_x_users_username_lc ON public.x_users(username_lc);
 ALTER TABLE public.x_users ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS "anon_all" ON public.x_users;
-CREATE POLICY "anon_all" ON public.x_users FOR ALL TO anon USING (true) WITH CHECK (true);
--- Hosted Supabase no longer exposes new public tables to the Data API by
--- default; the bot talks to Supabase with the anon key, like every table here.
-GRANT SELECT, INSERT, UPDATE ON public.x_users TO anon, service_role;
 
 -- ------------------------------------------------------------ keywords
 CREATE TABLE IF NOT EXISTS public.blocked_keywords (
@@ -194,8 +178,6 @@ CREATE TABLE IF NOT EXISTS public.blocked_keywords (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 ALTER TABLE public.blocked_keywords ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS "anon_all" ON public.blocked_keywords;
-CREATE POLICY "anon_all" ON public.blocked_keywords FOR ALL TO anon USING (true) WITH CHECK (true);
 
 -- ----------------------------------------------------------- error log
 CREATE TABLE IF NOT EXISTS public.error_log (
@@ -209,8 +191,6 @@ CREATE TABLE IF NOT EXISTS public.error_log (
 CREATE INDEX IF NOT EXISTS idx_error_log_logged_at ON public.error_log(logged_at DESC);
 CREATE INDEX IF NOT EXISTS idx_error_log_level ON public.error_log(level);
 ALTER TABLE public.error_log ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS "anon_all" ON public.error_log;
-CREATE POLICY "anon_all" ON public.error_log FOR ALL TO anon USING (true) WITH CHECK (true);
 
 -- --------------------------------------------------------------- feeds
 CREATE TABLE IF NOT EXISTS public.feeds (
@@ -224,8 +204,70 @@ CREATE TABLE IF NOT EXISTS public.feeds (
     error_count INTEGER NOT NULL DEFAULT 0
 );
 ALTER TABLE public.feeds ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS "anon_all" ON public.feeds;
-CREATE POLICY "anon_all" ON public.feeds FOR ALL TO anon USING (true) WITH CHECK (true);
+
+-- -------------------------------------------------------------- access
+-- Server-only: the app uses the secret (service_role) key, which bypasses
+-- RLS. RLS stays on with no policies, so the public anon/publishable key
+-- reaches nothing. Same block as migrations/2026-12-05_server_key_only.sql.
+-- 1. Drop every policy that opens a public table to anon / authenticated /
+--    PUBLIC (the old "anon_all" policies, plus any legacy table's).
+DO $$
+DECLARE r record;
+BEGIN
+    FOR r IN
+        SELECT schemaname, tablename, policyname
+        FROM pg_policies
+        WHERE schemaname = 'public'
+          AND roles && ARRAY['anon', 'authenticated', 'public']::name[]
+    LOOP
+        EXECUTE format('DROP POLICY %I ON %I.%I', r.policyname, r.schemaname, r.tablename);
+    END LOOP;
+END $$;
+
+-- 2. RLS on for every public table (with no policies left, RLS denies
+--    anon/authenticated even if a grant comes back later).
+DO $$
+DECLARE r record;
+BEGIN
+    FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+        EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', r.tablename);
+    END LOOP;
+END $$;
+
+-- 3. Table, view and sequence grants: none for the public roles; explicit
+--    for the backend (newer projects no longer grant service_role by default).
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO service_role;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
+
+-- 4. Our own RPCs (match_voted_items and any legacy ones): not callable by
+--    the public roles. Extension functions (pgvector) are left alone.
+DO $$
+DECLARE r record;
+BEGIN
+    FOR r IN
+        SELECT p.oid::regprocedure AS sig
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public'
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_depend d
+              WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'
+          )
+    LOOP
+        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC, anon, authenticated', r.sig);
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', r.sig);
+    END LOOP;
+END $$;
+
+-- 5. Future objects created from the SQL editor (role postgres) follow suit.
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO service_role;
 """
 
 

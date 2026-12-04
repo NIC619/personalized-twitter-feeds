@@ -24,7 +24,7 @@ class Settings(BaseSettings):
 
     # Supabase
     supabase_url: str = Field(..., description="Supabase project URL")
-    supabase_key: str = Field(..., description="Supabase anon key")
+    supabase_key: str = Field(..., description="Supabase secret (service_role) key; never the anon/publishable key")
 
     # Configuration
     fetch_hours: int = Field(default=24, description="Hours to look back for tweets")
