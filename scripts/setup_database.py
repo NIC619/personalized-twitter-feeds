@@ -209,60 +209,61 @@ ALTER TABLE public.feeds ENABLE ROW LEVEL SECURITY;
 -- Server-only: the app uses the secret (service_role) key, which bypasses
 -- RLS. RLS stays on with no policies, so the public anon/publishable key
 -- reaches nothing. Same block as migrations/2026-12-05_server_key_only.sql.
--- 1. Drop every policy that opens a public table to anon / authenticated /
---    PUBLIC (the old "anon_all" policies, plus any legacy table's).
+-- 1. Drop every policy on an app-owned table that opens it to anon /
+--    authenticated / PUBLIC (the old "anon_all" policies, legacy ones too).
 DO $$
 DECLARE r record;
 BEGIN
     FOR r IN
-        SELECT schemaname, tablename, policyname
-        FROM pg_policies
-        WHERE schemaname = 'public'
-          AND roles && ARRAY['anon', 'authenticated', 'public']::name[]
+        SELECT pol.polname, c.relname
+        FROM pg_policy pol
+        JOIN pg_class c ON c.oid = pol.polrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND pg_has_role(current_user, c.relowner, 'MEMBER')
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
+                          AND d.objid = c.oid AND d.deptype = 'e')
+          AND (pol.polroles @> ARRAY[0::oid]  -- PUBLIC
+               OR pol.polroles && ARRAY(SELECT oid FROM pg_roles
+                                        WHERE rolname IN ('anon', 'authenticated')))
     LOOP
-        EXECUTE format('DROP POLICY %I ON %I.%I', r.policyname, r.schemaname, r.tablename);
+        EXECUTE format('DROP POLICY %I ON public.%I', r.polname, r.relname);
     END LOOP;
 END $$;
 
--- 2. RLS on for every public table (with no policies left, RLS denies
---    anon/authenticated even if a grant comes back later). Tables that
---    belong to an extension are skipped; a table the running role may not
---    alter (owned by supabase_admin on hosted Supabase) is reported, not
---    fatal: its grants are still revoked in step 3.
+-- 2. App-owned tables, views and sequences: RLS on for tables (with no
+--    policies left it denies anon/authenticated even if a grant comes back
+--    later), no grants for the public roles (PUBLIC included: it reaches anon
+--    too), explicit grants for the backend (newer projects no longer give
+--    service_role any by default).
 DO $$
 DECLARE r record;
 BEGIN
     FOR r IN
-        SELECT c.relname
+        SELECT c.relname, c.relkind
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
-          AND NOT EXISTS (
-              SELECT 1 FROM pg_depend d
-              WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
-          )
+        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+          AND pg_has_role(current_user, c.relowner, 'MEMBER')
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
+                          AND d.objid = c.oid AND d.deptype = 'e')
     LOOP
-        BEGIN
-            EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', r.relname);
-        EXCEPTION WHEN insufficient_privilege THEN
-            RAISE WARNING 'RLS not enabled on public.% (not owned by %): check it by hand',
-                r.relname, current_user;
-        END;
+        IF r.relkind = 'S' THEN
+            EXECUTE format('REVOKE ALL ON SEQUENCE public.%I FROM PUBLIC, anon, authenticated', r.relname);
+            EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE public.%I TO service_role', r.relname);
+        ELSE
+            IF r.relkind IN ('r', 'p') THEN
+                EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', r.relname);
+            END IF;
+            EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC, anon, authenticated', r.relname);
+            EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO service_role', r.relname);
+        END IF;
     END LOOP;
 END $$;
 
--- 3. Table, view and sequence grants: none for the public roles (PUBLIC
---    included: a grant to PUBLIC reaches anon too); explicit for the backend
---    (newer projects no longer grant service_role by default).
-REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, anon, authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO service_role;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
-
--- 4. Our own routines (match_voted_items and any legacy functions or
+-- 3. App-owned routines (match_voted_items and any legacy functions or
 --    procedures): not callable by the public roles. ON ROUTINE covers
---    functions, procedures and aggregates alike. Extension functions
---    (pgvector) are left alone.
+--    functions, procedures and aggregates alike.
 DO $$
 DECLARE r record;
 BEGIN
@@ -271,17 +272,16 @@ BEGIN
         FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname = 'public'
-          AND NOT EXISTS (
-              SELECT 1 FROM pg_depend d
-              WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'
-          )
+          AND pg_has_role(current_user, p.proowner, 'MEMBER')
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass
+                          AND d.objid = p.oid AND d.deptype = 'e')
     LOOP
         EXECUTE format('REVOKE EXECUTE ON ROUTINE %s FROM PUBLIC, anon, authenticated', r.sig);
         EXECUTE format('GRANT EXECUTE ON ROUTINE %s TO service_role', r.sig);
     END LOOP;
 END $$;
 
--- 5. Future objects created by the role running this (postgres in the SQL
+-- 4. Future objects created by the role running this (postgres in the SQL
 --    editor) follow suit. PostgreSQL grants EXECUTE on every new function to
 --    PUBLIC by a global default that a schema-scoped rule cannot remove, so
 --    that one is revoked globally (no IN SCHEMA); service_role gets EXECUTE
@@ -295,6 +295,55 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM anon,
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO service_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO service_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO service_role;
+
+-- 5. Verify effective access (grants via PUBLIC and role membership count).
+--    App-owned object still reachable by anon/authenticated → the migration
+--    fails. Anything else in public they can reach (not ours to change) is
+--    listed as a WARNING to review by hand.
+DO $$
+DECLARE r record; leaks text := '';
+BEGIN
+    FOR r IN
+        SELECT format('%s %s', CASE WHEN c.relkind = 'S' THEN 'sequence' ELSE 'relation' END, c.relname) AS what,
+               pg_has_role(current_user, c.relowner, 'MEMBER')
+                 AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
+                                 AND d.objid = c.oid AND d.deptype = 'e') AS ours,
+               pg_get_userbyid(c.relowner) AS owner
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        CROSS JOIN (VALUES ('anon'), ('authenticated')) AS role(name)
+        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+          AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role.name)
+          AND CASE WHEN c.relkind = 'S'
+                   THEN has_sequence_privilege(role.name, c.oid, 'USAGE, SELECT, UPDATE')
+                   ELSE has_table_privilege(role.name, c.oid, 'SELECT, INSERT, UPDATE, DELETE')
+              END
+        UNION
+        SELECT format('routine %s', p.oid::regprocedure),
+               pg_has_role(current_user, p.proowner, 'MEMBER')
+                 AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass
+                                 AND d.objid = p.oid AND d.deptype = 'e'),
+               pg_get_userbyid(p.proowner)
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        CROSS JOIN (VALUES ('anon'), ('authenticated')) AS role(name)
+        WHERE n.nspname = 'public'
+          AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role.name)
+          AND has_function_privilege(role.name, p.oid, 'EXECUTE')
+          AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass
+                          AND d.objid = p.oid AND d.deptype = 'e')
+    LOOP
+        IF r.ours THEN
+            leaks := leaks || ' ' || r.what;
+        ELSE
+            RAISE WARNING 'public % (owned by %) is still reachable by anon/authenticated; not changed by this migration',
+                r.what, r.owner;
+        END IF;
+    END LOOP;
+    IF leaks <> '' THEN
+        RAISE EXCEPTION 'anon/authenticated can still reach:%', leaks;
+    END IF;
+END $$;
 """
 
 

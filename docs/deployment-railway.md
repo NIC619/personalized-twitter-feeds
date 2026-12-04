@@ -71,6 +71,10 @@ the code only reads the new tables from that version on. Phase 4 (`2026-10-31_ph
 **after** switching `SUPABASE_KEY` to the secret key everywhere (Railway, every
 local `.env` used by scripts or the MCP server) and redeploying; running it
 first takes the bot down until the key is switched.
+It only changes objects in `public` that the running role owns (not an
+extension's, not `supabase_admin`'s), then checks the result: it fails if anon
+can still reach one of the app's objects, and prints a WARNING for anything
+else in `public` anon can reach, for you to review.
 
 ## Operational notes
 
