@@ -7,7 +7,7 @@ import pytest
 from tornado.httpclient import HTTPClientError
 from tornado.testing import AsyncHTTPTestCase
 
-from src.webhook_server import make_app, redirect_url
+from src.webhook_server import SECRET_HEADER, make_app, redirect_url, webhook_secret
 
 
 class TestRedirectUrl:
@@ -27,7 +27,7 @@ class RedirectServerTest(AsyncHTTPTestCase):
         self.resolve = AsyncMock(side_effect=lambda item_id: {
             "42": "https://x.com/a/status/42",
         }.get(item_id))
-        return make_app(self.application, "secret", self.resolve)
+        return make_app(self.application, "s3cret", self.resolve)
 
     def test_redirects_known_item(self):
         resp = self.fetch("/r/42", follow_redirects=False)
@@ -48,8 +48,12 @@ class RedirectServerTest(AsyncHTTPTestCase):
     def test_health(self):
         assert self.fetch("/health").code == 200
 
+    def _post(self, body, secret="s3cret", path="/telegram"):
+        headers = {SECRET_HEADER: secret} if secret is not None else {}
+        return self.fetch(path, method="POST", body=body, headers=headers)
+
     def test_webhook_rejects_bad_json(self):
-        resp = self.fetch("/secret", method="POST", body="not json")
+        resp = self._post("not json")
         assert resp.code == 400
 
     def test_duplicate_update_id_enqueued_once(self):
@@ -57,11 +61,44 @@ class RedirectServerTest(AsyncHTTPTestCase):
         fake_update = MagicMock(update_id=7)
         with _patch("src.webhook_server.Update.de_json", return_value=fake_update):
             body = json.dumps({"update_id": 7})
-            r1 = self.fetch("/secret", method="POST", body=body)
-            r2 = self.fetch("/secret", method="POST", body=body)
+            r1 = self._post(body)
+            r2 = self._post(body)
         assert r1.code == 200 and r2.code == 200
         assert self.application.update_queue.put.await_count == 1
 
     def test_webhook_wrong_path_404(self):
-        resp = self.fetch("/other", method="POST", body="{}")
+        resp = self._post("{}", path="/other")
         assert resp.code == 404
+
+    def test_webhook_missing_secret_403_before_parsing(self):
+        from unittest.mock import patch as _patch
+        with _patch("src.webhook_server.Update.de_json") as de_json:
+            resp = self._post(json.dumps({"update_id": 1}), secret=None)
+        assert resp.code == 403
+        de_json.assert_not_called()
+        self.application.update_queue.put.assert_not_awaited()
+
+    def test_webhook_wrong_secret_403(self):
+        resp = self._post(json.dumps({"update_id": 1}), secret="nope")
+        assert resp.code == 403
+        self.application.update_queue.put.assert_not_awaited()
+
+    def test_old_token_path_gone(self):
+        resp = self._post("{}", path="/fake:token")
+        assert resp.code == 404
+
+
+class TestWebhookSecret:
+    def test_valid_for_telegram(self):
+        import re
+        s = webhook_secret("123:ABC")
+        assert re.fullmatch(r"[A-Za-z0-9_-]{1,256}", s)
+
+    def test_stable_and_token_bound(self):
+        assert webhook_secret("123:ABC") == webhook_secret("123:ABC")
+        assert webhook_secret("123:ABC") != webhook_secret("123:ABD")
+        assert "ABC" not in webhook_secret("123:ABC")
+
+    def test_make_app_rejects_empty_secret(self):
+        with pytest.raises(ValueError):
+            make_app(MagicMock(), "", AsyncMock())

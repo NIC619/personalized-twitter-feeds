@@ -12,18 +12,20 @@ from datetime import datetime
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ConversationHandler,
     ContextTypes,
     MessageHandler,
     MessageReactionHandler,
+    TypeHandler,
     filters,
 )
 
 from src.content import parent_item_id
 from src.feedback_flow import Vote, quoted_item_id
-from src.webhook_server import make_app
+from src.webhook_server import WEBHOOK_PATH, make_app, webhook_secret
 from src.bot.admin import AdminMixin
 from src.bot.capture import CaptureMixin
 from src.bot.constants import (
@@ -166,6 +168,7 @@ class TelegramCurator(
         self._quoted_items: dict[str, str] = {}  # item_id → id of the tweet it quotes
         self._parent_items: dict[str, str] = {}  # item_id → id of the tweet it replies to
         self._links_known: set[str] = set()  # item_ids whose quoted/parent links were recorded
+        self._rejected_chats: set[str] = set()  # foreign chats already logged once
         logger.info("Telegram bot initialized")
 
     async def initialize(self) -> None:
@@ -205,6 +208,10 @@ class TelegramCurator(
         """Set up message and callback handlers."""
         if not self.application:
             raise RuntimeError("Application not initialized")
+
+        # Owner gate: runs before every other handler (group -1) and stops
+        # updates from any chat but ours, whatever their type.
+        self.application.add_handler(TypeHandler(Update, self._gate_owner), group=-1)
 
         # Command handlers
         self.application.add_handler(
@@ -320,6 +327,25 @@ class TelegramCurator(
         )
 
         logger.info("Handlers set up")
+
+    def _is_owner_update(self, update: Update) -> bool:
+        """True if the update comes from the configured chat."""
+        chat = update.effective_chat
+        return chat is not None and str(chat.id) == str(self.chat_id)
+
+    async def _gate_owner(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Drop updates from any chat but ``chat_id``. No reply: a stranger
+        learns nothing about the bot."""
+        if self._is_owner_update(update):
+            return
+        chat = update.effective_chat
+        key = str(chat.id) if chat else "<none>"
+        if key not in self._rejected_chats:
+            self._rejected_chats.add(key)
+            logger.warning(f"Ignoring updates from unauthorized chat {key}")
+        raise ApplicationHandlerStop
 
     async def _handle_start(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -549,28 +575,28 @@ class TelegramCurator(
         """Start the bot in webhook mode.
 
         Runs our own HTTP server (see ``src/webhook_server.py``) so the same
-        port serves Telegram updates at ``/<token>`` and click-tracking
+        port serves Telegram updates at ``/telegram`` and click-tracking
         redirects at ``/r/<item_id>``.
 
         Args:
             webhook_url: Public HTTPS base URL Telegram will POST updates to
-                (e.g. https://app.up.railway.app). The bot token is appended
-                as the URL path so only Telegram can reach the endpoint.
+                (e.g. https://app.up.railway.app).
             port: Local port to bind the HTTP server on.
         """
         if not self.application:
             await self.initialize()
 
-        # Bot token as url_path acts as a shared secret between Telegram and us.
-        url_path = self.bot_token
-        full_url = f"{webhook_url.rstrip('/')}/{url_path}"
+        # The path carries no secret (it shows up in access logs); Telegram
+        # proves itself with the secret_token header instead.
+        secret = webhook_secret(self.bot_token)
+        full_url = f"{webhook_url.rstrip('/')}{WEBHOOK_PATH}"
 
-        logger.info(f"Starting webhook server on port {port}, url={webhook_url}/<token>")
-        app = make_app(self.application, url_path, self.resolve_open)
+        logger.info(f"Starting webhook server on port {port}, url={full_url}")
+        app = make_app(self.application, secret, self.resolve_open)
         server = app.listen(port, address="0.0.0.0")
         await self.application.start()
         await self.application.bot.set_webhook(
-            url=full_url, allowed_updates=Update.ALL_TYPES,
+            url=full_url, allowed_updates=Update.ALL_TYPES, secret_token=secret,
         )
 
         try:

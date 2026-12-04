@@ -13,6 +13,7 @@ import email
 import email.policy
 import imaplib
 import logging
+import ssl
 from email.message import EmailMessage
 from email.utils import parseaddr, parsedate_to_datetime
 from typing import Optional
@@ -79,7 +80,9 @@ class MailboxFetcher:
         self.folder = folder
         self.port = port
         self.delete_processed = delete_processed
-        self._imap_factory = imap_factory or (lambda: imaplib.IMAP4_SSL(host, port))
+        self._imap_factory = imap_factory or (lambda: imaplib.IMAP4_SSL(
+            host, port, ssl_context=ssl.create_default_context(),
+        ))
 
     def _connect(self):
         conn = self._imap_factory()
