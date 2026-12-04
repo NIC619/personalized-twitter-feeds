@@ -27,12 +27,29 @@ BEGIN
 END $$;
 
 -- 2. RLS on for every public table (with no policies left, RLS denies
---    anon/authenticated even if a grant comes back later).
+--    anon/authenticated even if a grant comes back later). Tables that
+--    belong to an extension are skipped; a table the running role may not
+--    alter (owned by supabase_admin on hosted Supabase) is reported, not
+--    fatal: its grants are still revoked in step 3.
 DO $$
 DECLARE r record;
 BEGIN
-    FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
-        EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', r.tablename);
+    FOR r IN
+        SELECT c.relname
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_depend d
+              WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
+          )
+    LOOP
+        BEGIN
+            EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', r.relname);
+        EXCEPTION WHEN insufficient_privilege THEN
+            RAISE WARNING 'RLS not enabled on public.% (not owned by %): check it by hand',
+                r.relname, current_user;
+        END;
     END LOOP;
 END $$;
 
@@ -70,7 +87,9 @@ END $$;
 --    editor) follow suit. PostgreSQL grants EXECUTE on every new function to
 --    PUBLIC by a global default that a schema-scoped rule cannot remove, so
 --    that one is revoked globally (no IN SCHEMA); service_role gets EXECUTE
---    back in public below.
+--    back in public below. Consequence: functions of an extension installed
+--    later *as postgres* need explicit GRANT EXECUTE to the roles that call
+--    them (Supabase installs most extensions as supabase_admin, unaffected).
 ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated;
