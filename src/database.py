@@ -353,8 +353,13 @@ class DatabaseClient:
         server) supersedes the prompt the reason was typed into.
         """
         try:
-            if latest_for is not None and self._latest_vote_id(latest_for) != signal_id:
-                return False
+            if latest_for is not None:
+                # One conditional UPDATE server-side: a check here followed by
+                # an update could be split by a newer vote.
+                res = self.client.rpc("set_vote_reason_if_latest", {
+                    "p_signal_id": signal_id, "p_item_id": latest_for, "p_reason": reason,
+                }).execute()
+                return res.data is True
             res = (
                 self.client.table("signals").update({"reason": reason})
                 .eq("id", signal_id).eq("kind", "vote").execute()

@@ -69,7 +69,9 @@ the code only reads the new tables from that version on. Phase 4 (`2026-10-31_ph
 
 `2026-12-05_reason_prompt_link.sql` adds `signals.prompt_chat_id` /
 `prompt_message_id`, which tie each reason prompt to its exact vote row so ✅ /
-✏️ / replies work after a restart. Run it **before** deploying that version:
+✏️ / replies work after a restart. It also adds the server-only RPC
+`set_vote_reason_if_latest`, which writes a recovered prompt's reason only if
+that vote is still the item's latest (one conditional `UPDATE`). Run it **before** deploying that version:
 a failed link lookup is treated as retryable (never a guess), so without the
 columns every prompt recovered after a restart would answer "try again".
 
