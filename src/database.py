@@ -268,6 +268,7 @@ class DatabaseClient:
             .eq("item_id", item_id)
             .eq("kind", "vote")
             .order("created_at", desc=True)
+            .order("id", desc=True)  # same tiebreak as set_vote_reason_if_latest
             .limit(1)
             .execute()
         )
@@ -298,6 +299,7 @@ class DatabaseClient:
                 .eq("item_id", item_id)
                 .eq("kind", "vote")
                 .order("created_at", desc=True)
+                .order("id", desc=True)  # same tiebreak as set_vote_reason_if_latest
                 .limit(1)
                 .execute()
             )
@@ -334,6 +336,7 @@ class DatabaseClient:
             .eq("prompt_message_id", prompt_message_id)
             .eq("kind", "vote")
             .order("created_at", desc=True)
+            .order("id", desc=True)  # same tiebreak as set_vote_reason_if_latest
             .limit(1)
             .execute()
         )

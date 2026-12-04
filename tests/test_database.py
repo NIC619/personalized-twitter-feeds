@@ -146,13 +146,13 @@ class TestSignals:
         assert rec["created_at"] == "2026-01-01T00:00:00+00:00"
 
     def test_update_latest_vote_reason_none(self, db):
-        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value
+        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.order.return_value.limit.return_value
         chain.execute.return_value = MagicMock(data=[])
         assert db.update_latest_vote_reason("1", "r") is False
         db.client.table.return_value.update.assert_not_called()
 
     def test_update_latest_vote_reason_updates(self, db):
-        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value
+        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.order.return_value.limit.return_value
         chain.execute.return_value = MagicMock(data=[{"id": 9}])
         assert db.update_latest_vote_reason("1", "r") is True
         db.client.table.return_value.update.assert_called_once_with({"reason": "r"})
@@ -165,7 +165,7 @@ class TestSignals:
         ({"expect_message_id": 8}, False),
     ])
     def test_update_latest_vote_reason_checks_expected_vote(self, db, expect, ok):
-        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value
+        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.order.return_value.limit.return_value
         chain.execute.return_value = MagicMock(data=[
             {"id": 9, "value": "up", "strength": 2, "telegram_message_id": 7}
         ])
@@ -173,7 +173,7 @@ class TestSignals:
         assert db.client.table.return_value.update.called is ok
 
     def test_update_latest_vote_reason_rejects_row_without_message_id(self, db):
-        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value
+        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.order.return_value.limit.return_value
         chain.execute.return_value = MagicMock(data=[
             {"id": 9, "value": "up", "strength": 1, "telegram_message_id": None}
         ])
@@ -181,7 +181,7 @@ class TestSignals:
         db.client.table.return_value.update.assert_not_called()
 
     def test_update_latest_vote_reason_false_when_no_row_updated(self, db):
-        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value
+        chain = db.client.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.order.return_value.limit.return_value
         chain.execute.return_value = MagicMock(data=[{"id": 9, "value": "up", "strength": 1}])
         db.client.table.return_value.update.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
         assert db.update_latest_vote_reason("1", "r") is False
@@ -514,7 +514,7 @@ class TestReasonPromptLink:
 
     def test_get_vote_by_prompt_scoped_and_current(self, db):
         sel = db.client.table.return_value.select.return_value
-        q = sel.eq.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value
+        q = sel.eq.return_value.eq.return_value.eq.return_value.order.return_value.order.return_value.limit.return_value
         q.execute.return_value = MagicMock(data=[{"id": 7, "item_id": "42"}])
         with patch.object(db, "_latest_vote_id", return_value=7):
             assert db.get_vote_by_prompt(-100, 555) == {"id": 7, "item_id": "42", "is_latest": True}
@@ -549,3 +549,25 @@ class TestConditionalReasonWrite:
         q.execute.return_value = MagicMock(data=[{"id": 9}])
         assert db.update_vote_reason(9, "why") is True
         db.client.rpc.assert_not_called()
+
+
+class TestLatestVoteTiebreak:
+    """Votes sharing a created_at: every "latest vote" lookup picks the higher
+    id, the same order set_vote_reason_if_latest uses (created_at, id)."""
+
+    def _chain(self, db):
+        return db.client.table.return_value.select.return_value.eq.return_value.eq.return_value
+
+    def test_latest_vote_id_orders_by_created_at_then_id(self, db):
+        eqs = self._chain(db)
+        eqs.order.return_value.order.return_value.limit.return_value.execute.return_value = MagicMock(data=[{"id": 2}])
+        assert db._latest_vote_id("42") == 2
+        eqs.order.assert_called_once_with("created_at", desc=True)
+        eqs.order.return_value.order.assert_called_once_with("id", desc=True)
+
+    def test_update_latest_vote_reason_same_tiebreak(self, db):
+        eqs = self._chain(db)
+        eqs.order.return_value.order.return_value.limit.return_value.execute.return_value = MagicMock(data=[])
+        db.update_latest_vote_reason("42", "why")
+        eqs.order.assert_called_once_with("created_at", desc=True)
+        eqs.order.return_value.order.assert_called_once_with("id", desc=True)
