@@ -108,8 +108,7 @@ class CaptureMixin:
     async def _recover_replied_prompt(self, message, replied) -> bool:
         """A reply to a reason prompt this process does not track (sent
         before a restart). Re-registers it so the reply is saved as the
-        reason. Returns True if the reply was answered here instead (the
-        prompt is outdated, closed, or can't be tied to its vote); it must
+        reason. Returns True if the reply was answered here instead; it must
         never fall through and be captured as a new note.
         """
         if self._parse_prompt_message(replied) is None:
@@ -117,24 +116,25 @@ class CaptureMixin:
         if replied.message_id in self._closed_prompts:
             await message.reply_text("⌛ That prompt is closed; reason not saved.")
             return True
-        # The DB link (looked up by the prompt's id) is authoritative; the
-        # keyboard is the fallback for prompts that predate it.
+        # The DB link (by the prompt's id) is authoritative; the keyboard
+        # tells a linking-era prompt from a legacy one.
         target = prompt_target(replied) or (None, None)
-        prompt, expired, _ = await self._recover_prompt(target[0], replied, target[1])
-        if expired:
-            await message.reply_text(expired)
-            return True
-        meta = self._prompt_meta.get(self._reason_prompts.get(replied.message_id, ""))
-        if prompt is None or (meta and meta.signal_id is None and meta.voted_message_id is None):
-            # Can't prove which vote it was for. ✏️ re-arms it: the callback
-            # sees which message the prompt answers.
-            if prompt is not None:
-                await self._forget_prompt(replied.message_id)
+        rec = await self._recover_prompt(target[0], replied, target[1])
+        if rec.status == "adopted":
+            return False  # caller saves the reason
+        if rec.status == "expired":
+            await message.reply_text(rec.text)
+        elif rec.status == "retry":
+            await message.reply_text(
+                "⚠️ Couldn't check that prompt right now. Reply again in a moment."
+            )
+        else:
+            # A legacy prompt: ✏️ re-arms it (the callback sees which
+            # message the prompt answers).
             await message.reply_text(
                 "⌛ I lost track of that prompt. Tap ✏️ on it again, then reply."
             )
-            return True
-        return False  # adopted → caller saves the reason
+        return True
 
     async def _handle_default_message(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE

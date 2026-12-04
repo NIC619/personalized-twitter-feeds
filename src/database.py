@@ -316,24 +316,32 @@ class DatabaseClient:
             logger.error(f"Error updating vote reason: {e}")
             raise
 
-    def link_reason_prompt(self, signal_id: int, prompt_message_id: int) -> None:
-        """Record which Telegram reason prompt belongs to a vote row."""
-        self.client.table("signals").update({"prompt_message_id": prompt_message_id}).eq(
-            "id", signal_id
-        ).eq("kind", "vote").execute()
+    def link_reason_prompt(self, signal_id: int, chat_id: int, prompt_message_id: int) -> None:
+        """Record which Telegram reason prompt (chat, message) belongs to a vote row.
+        Message ids are only unique within a chat, hence both."""
+        self.client.table("signals").update(
+            {"prompt_chat_id": chat_id, "prompt_message_id": prompt_message_id}
+        ).eq("id", signal_id).eq("kind", "vote").execute()
 
-    def get_vote_by_prompt(self, prompt_message_id: int) -> Optional[dict]:
-        """The vote row a reason prompt was linked to (None if none or deleted)."""
+    def get_vote_by_prompt(self, chat_id: int, prompt_message_id: int) -> Optional[dict]:
+        """The vote row a reason prompt was linked to, or None (never linked,
+        or the row was deleted). ``is_latest``: still the item's latest vote.
+        Errors propagate: a failed lookup is not "no link"."""
         res = (
             self.client.table("signals")
             .select("id,item_id,value,strength,telegram_message_id")
+            .eq("prompt_chat_id", chat_id)
             .eq("prompt_message_id", prompt_message_id)
             .eq("kind", "vote")
             .order("created_at", desc=True)
             .limit(1)
             .execute()
         )
-        return res.data[0] if res.data else None
+        if not res.data:
+            return None
+        row = dict(res.data[0])
+        row["is_latest"] = self._latest_vote_id(row["item_id"]) == row["id"]
+        return row
 
     def update_vote_reason(self, signal_id: int, reason: str) -> bool:
         """Attach a reason to one specific vote row. True if it still exists."""

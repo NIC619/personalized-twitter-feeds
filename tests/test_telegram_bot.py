@@ -1734,14 +1734,16 @@ class TestEditReasonAcrossRestart:
         assert "Tap ✏️" in msg.reply_text.await_args.args[0]
 
     @pytest.mark.asyncio
-    async def test_edit_on_legacy_prompt_rearms_keyboard_with_voted_id(self, vote_bot):
+    async def test_edit_on_legacy_prompt_keeps_legacy_keyboard(self, vote_bot):
         from src.feedback_flow import Vote, reason_prompt_text
         update, query = _query("rsn_edit:42", message_id=555)
         query.message.text = reason_prompt_text(Vote("up", 1), "guess").replace("<i>", "").replace("</i>", "")
         query.message.reply_to_message = SimpleNamespace(message_id=100)
         await vote_bot._handle_feedback(update, MagicMock())
         kb = query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0]
-        assert kb[0].callback_data == "rsn_ok:42:100"
+        # Unlinked adoption: no voted id, which would mark it linking-era
+        assert kb[0].callback_data == "rsn_ok:42"
+        assert vote_bot._prompt_meta["42"].voted_message_id == 100  # still matched in-process
 
     @pytest.mark.asyncio
     async def test_reply_without_keyboard_is_not_captured(self, vote_bot):
@@ -1875,21 +1877,67 @@ class TestPromptVoteLink:
         linked_bot.reason_confirm_callback.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_unlinked_prompt_falls_back_to_keyboard(self, linked_bot):
+    async def test_linking_era_prompt_without_link_is_not_guessed(self, linked_bot):
+        # Codex: the linked row was deleted (its link with it); a newer
+        # identical vote must not receive the old prompt's reason.
         from src.feedback_flow import reason_prompt_buttons
-        update, _ = self._reply_to(self._prompt(keyboard=reason_prompt_buttons("42", 100)))
+        update, msg = self._reply_to(self._prompt(keyboard=reason_prompt_buttons("42", 100)))
         assert await linked_bot._handle_text_signals(update)
-        linked_bot.reason_confirm_callback.assert_awaited_once_with(
-            "42", "my own words", vote="up", strength=1, message_id=100,
-        )
+        linked_bot.reason_confirm_callback.assert_not_awaited()
+        assert "changed or was removed" in msg.reply_text.await_args.args[0]
 
     @pytest.mark.asyncio
-    async def test_lookup_error_falls_back_to_keyboard(self, linked_bot):
+    async def test_lookup_error_is_retryable_not_a_fallback(self, linked_bot):
         from src.feedback_flow import reason_prompt_buttons
         linked_bot.prompt_vote_callback.side_effect = RuntimeError("db down")
+        update, msg = self._reply_to(self._prompt(keyboard=reason_prompt_buttons("42", 100)))
+        assert await linked_bot._handle_text_signals(update)
+        linked_bot.reason_confirm_callback.assert_not_awaited()
+        assert "again in a moment" in msg.reply_text.await_args.args[0]
+        assert 555 not in linked_bot._reason_prompts and 555 not in linked_bot._closed_prompts
+        # recovers once the DB is back
+        linked_bot.prompt_vote_callback.side_effect = None
+        linked_bot.prompt_vote_callback.return_value = {"id": 7, "item_id": "42", "is_latest": True}
         update, _ = self._reply_to(self._prompt(keyboard=reason_prompt_buttons("42", 100)))
         assert await linked_bot._handle_text_signals(update)
-        assert linked_bot.reason_confirm_callback.await_args.kwargs["message_id"] == 100
+        linked_bot.reason_confirm_callback.assert_awaited_once_with("42", "my own words", signal_id=7)
+
+    @pytest.mark.asyncio
+    async def test_button_lookup_error_keeps_prompt_open(self, linked_bot):
+        linked_bot.prompt_vote_callback.side_effect = RuntimeError("db down")
+        update, query = _query("rsn_ok:42:100", message_id=555)
+        query.message.text = self._prompt(edit=False).text
+        await linked_bot._handle_feedback(update, MagicMock())
+        linked_bot.reason_confirm_callback.assert_not_awaited()
+        query.edit_message_text.assert_not_awaited()
+        query.message.reply_text.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_linked_row_superseded_by_newer_vote(self, linked_bot):
+        linked_bot.prompt_vote_callback.return_value = {"id": 7, "item_id": "42", "is_latest": False}
+        update, msg = self._reply_to(self._prompt(keyboard=None))
+        assert await linked_bot._handle_text_signals(update)
+        linked_bot.reason_confirm_callback.assert_not_awaited()
+        assert "vote changed" in msg.reply_text.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_skip_on_superseded_prompt_still_closes_it(self, linked_bot):
+        linked_bot.prompt_vote_callback.return_value = {"id": 7, "item_id": "42", "is_latest": False}
+        update, query = _query("rsn_skip:42:100", message_id=555)
+        query.message.text = self._prompt(edit=False).text
+        await linked_bot._handle_feedback(update, MagicMock())
+        assert "(no reason)" in query.edit_message_text.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_legacy_button_still_uses_reply_parent(self, linked_bot):
+        # Pre-deploy prompt (no voted id), no link: PR #14's matching
+        update, query = _query("rsn_ok:42", message_id=555)
+        query.message.text = self._prompt(edit=False).text
+        query.message.reply_to_message = SimpleNamespace(message_id=100)
+        await linked_bot._handle_feedback(update, MagicMock())
+        linked_bot.reason_confirm_callback.assert_awaited_once_with(
+            "42", "guess", vote="up", strength=1, message_id=100,
+        )
 
     @pytest.mark.asyncio
     async def test_unprovable_prompt_asks_for_edit_and_stays_unadopted(self, linked_bot):
