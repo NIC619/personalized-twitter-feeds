@@ -1660,3 +1660,128 @@ class TestParentTweetVote:
         kwargs = vote_bot.application.bot.send_message.call_args[1]
         assert "┃ The original proposal" in kwargs["text"]
         assert kwargs["reply_markup"].inline_keyboard[-1][0].callback_data == "qt:3"
+
+
+class TestEditReasonAcrossRestart:
+    """✏️ then a restart then a typed reply: the reason still lands on its vote."""
+
+    @staticmethod
+    def _edit_mode_prompt(item_id="42", vote=None, keyboard=True, message_id=555, voted=100):
+        from src.feedback_flow import Vote, reason_edit_text, reason_prompt_buttons
+        text = reason_edit_text(vote or Vote("up", 1), "guess")
+        return SimpleNamespace(
+            message_id=message_id,
+            text=text.replace("<i>", "").replace("</i>", ""),
+            reply_markup=reason_prompt_buttons(item_id, voted) if keyboard else None,
+        )
+
+    @staticmethod
+    def _reply(replied, text="my own words"):
+        msg = MagicMock()
+        msg.text = text
+        msg.chat_id = 12345
+        msg.reply_to_message = replied
+        msg.reply_text = AsyncMock()
+        update = MagicMock(); update.message = msg
+        return update, msg
+
+    @pytest.mark.asyncio
+    async def test_edit_keeps_prompt_text_and_keyboard(self, vote_bot):
+        from src.feedback_flow import Vote, parse_reason_prompt
+        vote_bot._item_prompts["42"] = (555, "guess")
+        vote_bot._reason_prompts[555] = "42"
+        vote_bot._prompt_meta["42"] = PromptMeta(Vote("up", 2), 100, False)
+        update, query = _query("rsn_edit:42", message_id=555)
+        await vote_bot._handle_feedback(update, MagicMock())
+        args, kwargs = query.edit_message_text.call_args
+        plain = args[0].replace("<i>", "").replace("</i>", "")
+        assert parse_reason_prompt(plain) == (Vote("up", 2), "guess")
+        assert "Reply to this message" in plain
+        assert [b.callback_data for b in kwargs["reply_markup"].inline_keyboard[0]] == [
+            "rsn_ok:42:100", "rsn_edit:42:100", "rsn_skip:42:100",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_reply_after_restart_saves_reason(self, vote_bot):
+        from src.feedback_flow import Vote
+        update, msg = self._reply(self._edit_mode_prompt(vote=Vote("down", 1)))
+        assert await vote_bot._handle_text_signals(update)
+        vote_bot.reason_confirm_callback.assert_awaited_once_with(
+            "42", "my own words", vote="down", strength=1, message_id=100,
+        )
+        vote_bot.note_callback.assert_not_awaited()
+        msg.reply_text.assert_awaited_once_with("✅ Reason saved.")
+
+    @pytest.mark.asyncio
+    async def test_reply_to_open_prompt_after_restart_saves_reason(self, vote_bot):
+        from src.feedback_flow import Vote, reason_prompt_buttons, reason_prompt_text
+        replied = SimpleNamespace(
+            message_id=555,
+            text=reason_prompt_text(Vote("up", 1), "guess").replace("<i>", "").replace("</i>", ""),
+            reply_markup=reason_prompt_buttons("42", 100),
+        )
+        update, _ = self._reply(replied)
+        assert await vote_bot._handle_text_signals(update)
+        vote_bot.reason_confirm_callback.assert_awaited_once_with(
+            "42", "my own words", vote="up", strength=1, message_id=100,
+        )
+
+    @pytest.mark.asyncio
+    async def test_legacy_keyboard_asks_to_tap_edit_again(self, vote_bot):
+        update, msg = self._reply(self._edit_mode_prompt(voted=None))
+        assert await vote_bot._handle_text_signals(update)
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+        assert "Tap ✏️" in msg.reply_text.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_edit_on_legacy_prompt_rearms_keyboard_with_voted_id(self, vote_bot):
+        from src.feedback_flow import Vote, reason_prompt_text
+        update, query = _query("rsn_edit:42", message_id=555)
+        query.message.text = reason_prompt_text(Vote("up", 1), "guess").replace("<i>", "").replace("</i>", "")
+        query.message.reply_to_message = SimpleNamespace(message_id=100)
+        await vote_bot._handle_feedback(update, MagicMock())
+        kb = query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0]
+        assert kb[0].callback_data == "rsn_ok:42:100"
+
+    @pytest.mark.asyncio
+    async def test_reply_without_keyboard_is_not_captured(self, vote_bot):
+        vote_bot.capture_text_callback = AsyncMock()
+        update, msg = self._reply(self._edit_mode_prompt(keyboard=False))
+        assert await vote_bot._handle_text_signals(update)
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+        vote_bot.note_callback.assert_not_awaited()
+        assert "Tap ✏️" in msg.reply_text.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_reply_to_outdated_prompt(self, vote_bot):
+        vote_bot._item_prompts["42"] = (777, "newer")
+        vote_bot._reason_prompts[777] = "42"
+        update, msg = self._reply(self._edit_mode_prompt())
+        assert await vote_bot._handle_text_signals(update)
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+        assert "Outdated" in msg.reply_text.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_reply_after_revote(self, vote_bot):
+        from src.feedback_flow import Vote
+        vote_bot._item_votes["42"] = Vote("down", 1)
+        update, msg = self._reply(self._edit_mode_prompt())
+        assert await vote_bot._handle_text_signals(update)
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+        assert "vote changed" in msg.reply_text.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_reply_to_closed_prompt(self, vote_bot):
+        vote_bot._mark_prompt_closed(555)
+        update, msg = self._reply(self._edit_mode_prompt())
+        assert await vote_bot._handle_text_signals(update)
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_reply_to_completed_prompt_is_a_note(self, vote_bot):
+        vote_bot._message_items[555] = "42"
+        replied = SimpleNamespace(message_id=555, text="👍 ✅ timing", reply_markup=None)
+        update, _ = self._reply(replied, text="later thought")
+        assert await vote_bot._handle_text_signals(update)
+        vote_bot.reason_confirm_callback.assert_not_awaited()
+        vote_bot.note_callback.assert_awaited_once()

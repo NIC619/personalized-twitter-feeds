@@ -30,10 +30,12 @@ from src.content import (
 )
 from src.feedback_flow import (
     Vote,
+    parse_reason_callback,
     parse_reason_prompt,
     parse_vote_callback,
     quoted_item_id,
     reason_done_text,
+    reason_edit_text,
     reason_prompt_buttons,
     reason_prompt_text,
     vote_buttons,
@@ -98,24 +100,19 @@ class FeedbackMixin:
 
         # Reason prompt: "rsn_ok|rsn_edit|rsn_skip:{item_id}"
         elif data.startswith(("rsn_ok:", "rsn_edit:", "rsn_skip:")):
-            action, _, item_id = data.partition(":")
+            parsed = parse_reason_callback(data)
+            if not parsed:
+                return
+            action, item_id, voted_message_id = parsed
             msg_id = getattr(query.message, "message_id", None)
             prompt = self._item_prompts.get(item_id)
             if prompt is None or prompt[0] != msg_id:
-                # Not the prompt this process tracks. Act only if the message
-                # still reads as an open prompt: a delayed callback on a
-                # completed or inaccessible message is left alone.
-                if msg_id in self._closed_prompts or self._parse_prompt_message(query.message) is None:
-                    return
-                if prompt is not None:
-                    # An older prompt's keyboard: a newer prompt owns this item now
-                    await self._expire_reason_prompt(query, "⌛ Outdated prompt; use the newer one.")
-                    return
-                if action != "rsn_skip" and item_id in self._item_votes:
-                    # Voted again since this (pre-restart) prompt was sent
-                    await self._expire_reason_prompt(query, "⌛ This vote changed; reason not saved.")
-                    return
-                prompt = self._adopt_reason_prompt(item_id, query.message)
+                prompt, expired = self._recover_prompt(
+                    item_id, query.message, voted_message_id,
+                    allow_revoted=action == "rsn_skip",
+                )
+                if expired:
+                    await self._expire_reason_prompt(query, expired)
                 if prompt is None:
                     return
             if action == "rsn_ok":
@@ -125,9 +122,18 @@ class FeedbackMixin:
                     except Exception:
                         pass
             elif action == "rsn_edit":
+                # Keep the prompt text and keyboard: the reply can then be
+                # matched to its vote even after a restart, and ✅ / Skip
+                # still work if the user changes their mind.
+                meta = self._prompt_meta.get(item_id)
+                vote = meta.vote if meta else self._item_votes.get(item_id) or Vote("up", 1)
                 try:
                     await query.edit_message_text(
-                        "✏️ Reply to this message with your reason.", parse_mode="HTML",
+                        reason_edit_text(vote, self._escape_html(prompt[1])),
+                        parse_mode="HTML",
+                        reply_markup=reason_prompt_buttons(
+                            item_id, meta.voted_message_id if meta else voted_message_id,
+                        ),
                     )
                 except Exception:
                     pass
@@ -521,7 +527,7 @@ class FeedbackMixin:
             sent = await self.application.bot.send_message(
                 chat_id=self.chat_id,
                 text=reason_prompt_text(vote, self._escape_html(proposal)),
-                reply_markup=reason_prompt_buttons(item_id),
+                reply_markup=reason_prompt_buttons(item_id, message_id),
                 parse_mode="HTML",
                 reply_to_message_id=message_id,
             )
@@ -540,11 +546,36 @@ class FeedbackMixin:
         self._item_prompts[item_id] = (sent.message_id, proposal)
         self._prompt_meta[item_id] = PromptMeta(vote, message_id, False, generation)
 
-    def _adopt_reason_prompt(self, item_id: str, message) -> Optional[tuple[int, str]]:
+    def _recover_prompt(
+        self, item_id: str, message, voted_message_id: Optional[int] = None,
+        allow_revoted: bool = False,
+    ) -> tuple[Optional[tuple[int, str]], Optional[str]]:
+        """Adopt a prompt this process does not track (sent before a restart).
+
+        Returns (prompt, None) when adopted; (None, text) when the message
+        should be expired with ``text``; (None, None) when it is not an open
+        prompt at all (completed, closed or inaccessible) and is left alone.
+        """
+        msg_id = getattr(message, "message_id", None)
+        if msg_id in self._closed_prompts or self._parse_prompt_message(message) is None:
+            return None, None
+        if item_id in self._item_prompts:
+            # An older prompt: a newer prompt owns this item now
+            return None, "⌛ Outdated prompt; use the newer one."
+        if not allow_revoted and item_id in self._item_votes:
+            # Voted again since this (pre-restart) prompt was sent
+            return None, "⌛ This vote changed; reason not saved."
+        return self._adopt_reason_prompt(item_id, message, voted_message_id), None
+
+    def _adopt_reason_prompt(
+        self, item_id: str, message, voted_message_id: Optional[int] = None,
+    ) -> Optional[tuple[int, str]]:
         """Re-register a prompt the bot no longer tracks (e.g. sent before a restart).
 
         The prompt message itself carries the vote label and the proposal, so
-        ✅ and ✏️ keep working without in-memory state.
+        ✅ and ✏️ keep working without in-memory state. The voted message is
+        the one the prompt replies to when Telegram includes it (callbacks),
+        else the id carried in the keyboard (typed replies).
         """
         parsed = self._parse_prompt_message(message)
         if not parsed:
@@ -554,6 +585,8 @@ class FeedbackMixin:
         vote, proposal = parsed
         parent = getattr(message, "reply_to_message", None)
         parent_id = getattr(parent, "message_id", None)
+        if not isinstance(parent_id, int):
+            parent_id = voted_message_id
         prompt = (message.message_id, proposal)
         self._item_prompts[item_id] = prompt
         self._reason_prompts[message.message_id] = item_id

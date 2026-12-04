@@ -203,3 +203,30 @@ def test_parse_reason_prompt_roundtrip():
     assert parse_reason_prompt("👍 Liked because: R&D < 5 because: why??") == (
         Vote("up", 1), "R&D < 5 because: why?"
     )
+
+
+def test_parse_reason_prompt_in_edit_mode():
+    from src.feedback_flow import parse_reason_prompt, reason_edit_text
+    vote = Vote("up", 2)
+    text = reason_edit_text(vote, "solid data").replace("<i>", "").replace("</i>", "")
+    assert parse_reason_prompt(text) == (vote, "solid data")
+
+
+def test_prompt_target_from_keyboard():
+    from types import SimpleNamespace
+    from src.feedback_flow import prompt_target, reason_prompt_buttons
+    assert prompt_target(SimpleNamespace(reply_markup=reason_prompt_buttons("blog_ab12", 100))) == ("blog_ab12", 100)
+    assert prompt_target(SimpleNamespace(reply_markup=reason_prompt_buttons("42"))) == ("42", None)
+    assert prompt_target(SimpleNamespace(reply_markup=None)) is None
+    assert prompt_target(SimpleNamespace()) is None
+
+
+def test_parse_reason_callback():
+    from src.feedback_flow import parse_reason_callback, reason_prompt_buttons
+    assert parse_reason_callback("rsn_ok:42") == ("rsn_ok", "42", None)
+    assert parse_reason_callback("rsn_edit:42:100") == ("rsn_edit", "42", 100)
+    assert parse_reason_callback("rsn_skip:note_abcdef0123456789:7") == ("rsn_skip", "note_abcdef0123456789", 7)
+    assert parse_reason_callback("rsn_ok:") is None
+    assert parse_reason_callback("vote:42:up") is None
+    longest = reason_prompt_buttons("note_" + "f" * 16, 9_999_999_999).inline_keyboard[0]
+    assert all(len(b.callback_data.encode()) <= 64 for b in longest)
