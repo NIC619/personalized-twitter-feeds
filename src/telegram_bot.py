@@ -161,6 +161,7 @@ class TelegramCurator(
         self._closed_prompts: dict[int, None] = {}  # recently closed prompt msg ids (insertion-ordered)
         self._feed_list: dict[str, list[dict]] = {}  # chat_id → feeds shown by /feed list
         self._blockword_list: dict[str, list[str]] = {}  # chat_id → keyword list shown
+        self._keyboard_locks: dict[int, list] = {}  # message_id → [Lock, users]: ordered keyboard edits
         self._tasks: set[asyncio.Task] = set()  # background tasks (reason proposals)
         self._vote_generation: dict[str, int] = {}  # item_id → bumps on every (re)vote
         self._quoted_items: dict[str, str] = {}  # item_id → id of the tweet it quotes

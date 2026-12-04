@@ -170,10 +170,12 @@ class FeedbackMixin:
             await self._cancel_vote(item_id, restore_keyboard=False)
             self._item_votes.pop(item_id, None)
             username = self._tweet_authors.get(item_id)
-            await query.edit_message_reply_markup(
-                reply_markup=self._make_tweet_buttons(
+            await self._set_keyboard(
+                query.message.message_id,
+                self._make_tweet_buttons(
                     item_id, username, **await self._links_for(item_id, query),
-                )
+                ),
+                query=query,
             )
             logger.info(f"Feedback undone: item={item_id}")
 
@@ -427,7 +429,12 @@ class FeedbackMixin:
             if write_failed:
                 await self._vote_failed(item_id, message_id, generation)
             elif grace:
-                await self._set_keyboard(message_id, voted_buttons(item_id, vote, undo=False))
+                # Only if this vote is still the current one when the edit is
+                # sent: a newer vote's keyboard must not be overwritten.
+                await self._set_keyboard(
+                    message_id, voted_buttons(item_id, vote, undo=False),
+                    item_id=item_id, generation=generation,
+                )
             return write_failed
 
         if grace:
@@ -452,6 +459,7 @@ class FeedbackMixin:
         await self._remove_reason_prompt(item_id)
         await self._set_keyboard(
             message_id, self._make_tweet_buttons(item_id, self._tweet_authors.get(item_id)),
+            item_id=item_id, generation=generation,
         )
         try:
             await self.application.bot.send_message(
@@ -494,16 +502,33 @@ class FeedbackMixin:
                 self._make_tweet_buttons(item_id, self._tweet_authors.get(item_id)),
             )
 
-    async def _set_keyboard(self, message_id: int, markup, query=None) -> None:
+    async def _set_keyboard(
+        self, message_id: int, markup, query=None,
+        item_id: Optional[str] = None, generation: Optional[int] = None,
+    ) -> None:
+        """Edit a message's keyboard. Edits to one message are serialised, so
+        they land in the order they were issued; with ``generation`` the edit
+        is dropped if that vote is no longer current by the time it would be
+        sent (a newer vote's keyboard wins)."""
+        entry = self._keyboard_locks.setdefault(message_id, [asyncio.Lock(), 0])
+        entry[1] += 1
         try:
-            if query is not None:
-                await query.edit_message_reply_markup(reply_markup=markup)
-            else:
-                await self.application.bot.edit_message_reply_markup(
-                    chat_id=self.chat_id, message_id=message_id, reply_markup=markup,
-                )
-        except Exception as e:
-            logger.debug(f"Keyboard update skipped for {message_id}: {e}")
+            async with entry[0]:
+                if generation is not None and self._vote_generation.get(item_id) != generation:
+                    return
+                try:
+                    if query is not None:
+                        await query.edit_message_reply_markup(reply_markup=markup)
+                    else:
+                        await self.application.bot.edit_message_reply_markup(
+                            chat_id=self.chat_id, message_id=message_id, reply_markup=markup,
+                        )
+                except Exception as e:
+                    logger.debug(f"Keyboard update skipped for {message_id}: {e}")
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0:
+                self._keyboard_locks.pop(message_id, None)
 
     def _vote_is_current(self, item_id: str, generation: Optional[int]) -> bool:
         """False once the vote was undone, retracted or re-cast since ``generation``."""

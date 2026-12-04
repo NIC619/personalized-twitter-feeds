@@ -1763,3 +1763,44 @@ class TestCancelDuringWrite:
         await asyncio.sleep(0)
         assert task.cancelled()
         vote_bot.feedback_callback.assert_not_awaited()
+
+
+class TestKeyboardOrdering:
+    """An older vote's keyboard edit never lands after a newer vote's."""
+
+    @pytest.mark.asyncio
+    async def test_new_vote_keyboard_wins_over_inflight_old_edit(self, vote_bot):
+        from src.feedback_flow import Vote
+        vote_bot._grace_wait = AsyncMock()  # undo window ends at once
+        vote_bot.feedback_callback = AsyncMock(return_value=1)
+        landed, first_edit_entered, release_first = [], asyncio.Event(), asyncio.Event()
+
+        async def edit(chat_id=None, message_id=None, reply_markup=None):
+            labels = [b.text for row in reply_markup.inline_keyboard for b in row]
+            if not first_edit_entered.is_set() and not any("Undo" in t for t in labels):
+                first_edit_entered.set()  # the old vote's post-save edit
+                await release_first.wait()
+            landed.append(labels)
+        vote_bot.application.bot.edit_message_reply_markup = AsyncMock(side_effect=edit)
+
+        await vote_bot._record_vote("42", Vote("up", 1), 100, source="button", grace=True)
+        await asyncio.wait_for(first_edit_entered.wait(), 1)  # old edit in flight
+        assert "42" not in vote_bot._pending_feedback  # past the point Codex hit
+        newer = asyncio.create_task(
+            vote_bot._record_vote("42", Vote("down", 1), 100, source="reaction", grace=False)
+        )
+        await asyncio.sleep(0.01)
+        release_first.set()
+        await asyncio.wait_for(newer, 1)
+        await asyncio.gather(*vote_bot._tasks, return_exceptions=True)
+        from src.feedback_flow import voted_buttons
+        final = [b.text for row in voted_buttons("42", Vote("down", 1), undo=False).inline_keyboard for b in row]
+        assert landed[-1] == final
+
+    @pytest.mark.asyncio
+    async def test_stale_generation_edit_is_dropped(self, vote_bot):
+        from src.feedback_flow import Vote, voted_buttons
+        vote_bot._vote_generation["42"] = 2
+        await vote_bot._set_keyboard(100, voted_buttons("42", Vote("up", 1), undo=False), item_id="42", generation=1)
+        vote_bot.application.bot.edit_message_reply_markup.assert_not_awaited()
+        assert vote_bot._keyboard_locks == {}
