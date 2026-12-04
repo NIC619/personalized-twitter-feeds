@@ -14,7 +14,9 @@ Use :func:`make_client` for the client and :func:`get_limited` to read.
 import ipaddress
 import logging
 import socket
-from typing import Optional
+import time
+from contextlib import contextmanager
+from typing import Iterator, Optional
 
 import httpcore
 import httpx
@@ -77,16 +79,25 @@ class PublicOnlyBackend(httpcore.NetworkBackend):
             # address is a classic way around a "first address" check.
             logger.warning(f"Blocked outbound fetch to {host}:{port} (resolves to {blocked[0]})")
             raise httpcore.ConnectError(f"blocked non-public destination {host} ({blocked[0]})")
+        # One deadline for the whole connect, shared out across addresses so
+        # a dead first address (often IPv6) still leaves time for the next.
+        deadline = None if timeout is None else time.monotonic() + timeout
         last: Optional[Exception] = None
-        for addr in addresses:
+        for i, addr in enumerate(addresses):
+            attempt_timeout = None
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                attempt_timeout = remaining / (len(addresses) - i)
             try:
                 return self._inner.connect_tcp(
-                    addr, port, timeout=timeout,
+                    addr, port, timeout=attempt_timeout,
                     local_address=local_address, socket_options=socket_options,
                 )
-            except httpcore.ConnectError as e:
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
                 last = e
-        raise last  # type: ignore[misc]
+        raise last or httpcore.ConnectTimeout(f"timed out connecting to {host}")
 
     def connect_unix_socket(self, path, timeout=None, socket_options=None):
         raise httpcore.ConnectError("unix sockets are not allowed")
@@ -96,32 +107,58 @@ class PublicOnlyBackend(httpcore.NetworkBackend):
 
 
 def make_client(timeout: float = 30.0, backend: Optional[httpcore.NetworkBackend] = None) -> httpx.Client:
-    """httpx client for untrusted URLs: public destinations only, bounded
-    redirects. Environment proxies are ignored (an explicit transport
-    disables them), so nothing bypasses the backend."""
+    """httpx client for untrusted URLs: public destinations only. Redirects
+    are not followed by httpx (it would read every intermediate body, outside
+    any cap); use :func:`get_limited` / :func:`resolve_final_url`.
+    Environment proxies are ignored (an explicit transport disables them),
+    so nothing bypasses the backend."""
     transport = httpx.HTTPTransport()
     # httpx exposes no network_backend option; httpcore's pool reads this
-    # attribute for every new connection. Covered by tests/test_http_policy.py.
-    transport._pool._network_backend = backend or PublicOnlyBackend()
+    # attribute for every new connection. Fail closed if a dependency upgrade
+    # moves it (versions pinned in requirements.txt; tests/test_http_policy.py
+    # exercises the hook against a real socket).
+    pool = getattr(transport, "_pool", None)
+    if pool is None or not hasattr(pool, "_network_backend"):
+        raise RuntimeError("httpx/httpcore internals changed: cannot install the outbound policy")
+    pool._network_backend = backend or PublicOnlyBackend()
     return httpx.Client(
         transport=transport,
         timeout=timeout,
-        follow_redirects=True,
-        max_redirects=MAX_REDIRECTS,
+        follow_redirects=False,
         headers={"User-Agent": USER_AGENT},
     )
+
+
+@contextmanager
+def _open(client: httpx.Client, method: str, url: str) -> Iterator[httpx.Response]:
+    """Stream the final response after following up to MAX_REDIRECTS hops.
+    Intermediate responses are closed unread."""
+    request = client.build_request(method, url)
+    for _ in range(MAX_REDIRECTS + 1):
+        response = client.send(request, stream=True, follow_redirects=False)
+        next_request = response.next_request if response.is_redirect else None
+        if next_request is None:
+            try:
+                yield response
+            finally:
+                response.close()
+            return
+        response.close()
+        request = next_request
+    raise httpx.TooManyRedirects(f"more than {MAX_REDIRECTS} redirects: {url}", request=request)
 
 
 def get_limited(
     client: httpx.Client, url: str, max_bytes: int = MAX_RESPONSE_BYTES, method: str = "GET",
 ) -> httpx.Response:
-    """Fetch ``url`` and read at most ``max_bytes`` of (decoded) body.
+    """Fetch ``url`` (following redirects) and read at most ``max_bytes`` of
+    (decoded) body. ``response.url`` is the final URL.
 
     Raises:
         ResponseTooLarge: the body is larger than ``max_bytes``.
-        httpx.HTTPError: anything else httpx raises.
+        httpx.HTTPError: anything else httpx raises (TooManyRedirects too).
     """
-    with client.stream(method, url) as response:
+    with _open(client, method, url) as response:
         declared = response.headers.get("content-length")
         if declared and declared.isdigit() and int(declared) > max_bytes:
             raise ResponseTooLarge(f"{url}: {declared} bytes exceeds {max_bytes}")
@@ -139,9 +176,8 @@ def get_limited(
 def resolve_final_url(client: httpx.Client, url: str) -> str:
     """Final URL after redirects, without reading any body."""
     try:
-        with client.stream("HEAD", url) as response:
+        with _open(client, "HEAD", url) as response:
             return str(response.url)
     except httpx.HTTPError:
-        with client.stream("GET", url) as response:  # some hosts reject HEAD
+        with _open(client, "GET", url) as response:  # some hosts reject HEAD
             return str(response.url)
-

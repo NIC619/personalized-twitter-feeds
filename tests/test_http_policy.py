@@ -67,6 +67,22 @@ class TestBackend:
         inner.connect_tcp.side_effect = [httpcore.ConnectError("refused"), stream]
         assert b.connect_tcp("two.test", 80) is stream
 
+    def test_connect_timeout_falls_back_to_next_address(self):
+        b, inner = self._backend({"v6first.test": ["2606:4700::1", "93.184.216.34"]})
+        stream = object()
+        inner.connect_tcp.side_effect = [httpcore.ConnectTimeout("v6 dead"), stream]
+        assert b.connect_tcp("v6first.test", 443, timeout=10) is stream
+        first, second = inner.connect_tcp.call_args_list
+        # the deadline is shared: the first address gets half, not all of it
+        assert first.kwargs["timeout"] == pytest.approx(5, abs=0.5)
+        assert second.kwargs["timeout"] <= 10
+
+    def test_all_addresses_time_out(self):
+        b, inner = self._backend({"dead.test": ["93.184.216.34", "93.184.216.35"]})
+        inner.connect_tcp.side_effect = httpcore.ConnectTimeout("dead")
+        with pytest.raises(httpcore.ConnectTimeout):
+            b.connect_tcp("dead.test", 443, timeout=1)
+
     def test_unresolvable(self):
         def boom(host, port):
             raise OSError("nxdomain")
@@ -97,6 +113,8 @@ class _Handler(BaseHTTPRequestHandler):
             "/big": (200, {}, BIG),
             "/to-internal": (302, {"Location": f"http://internal.test:{port}/ok"}, b""),
             "/to-ok": (302, {"Location": f"http://public.test:{port}/ok"}, b""),
+            "/fat-redirect": (302, {"Location": f"http://public.test:{port}/ok"}, BIG),
+            "/loop": (302, {"Location": f"http://public.test:{port}/loop"}, b""),
         }
         if self.path == "/chunked-big":
             self.send_response(200)
@@ -187,3 +205,32 @@ def test_resolve_final_url(client, server):
     assert resolve_final_url(client, f"http://public.test:{server}/to-ok").endswith("/ok")
     with pytest.raises(httpx.ConnectError):
         resolve_final_url(client, f"http://public.test:{server}/to-internal")
+
+
+def test_redirect_bodies_are_never_read(client, server, monkeypatch):
+    read_statuses = []
+    real_iter = httpx.Response.iter_bytes
+
+    def spy(self, *a, **kw):
+        read_statuses.append(self.status_code)
+        return real_iter(self, *a, **kw)
+    monkeypatch.setattr(httpx.Response, "iter_bytes", spy)
+    monkeypatch.setattr(httpx.Response, "read", lambda self: pytest.fail(f"read() on {self.status_code}"))
+
+    r = get_limited(client, f"http://public.test:{server}/fat-redirect", max_bytes=1000)
+    assert "hi" in r.text and read_statuses == [200]
+    assert resolve_final_url(client, f"http://public.test:{server}/fat-redirect").endswith("/ok")
+    assert read_statuses == [200]
+
+
+def test_redirect_limit(client, server):
+    with pytest.raises(httpx.TooManyRedirects):
+        get_limited(client, f"http://public.test:{server}/loop")
+
+
+def test_make_client_fails_closed_without_pool_hook(monkeypatch):
+    class NoPool:
+        pass
+    monkeypatch.setattr(http_policy.httpx, "HTTPTransport", NoPool)
+    with pytest.raises(RuntimeError, match="internals"):
+        make_client()
