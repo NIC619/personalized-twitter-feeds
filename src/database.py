@@ -56,6 +56,9 @@ class DatabaseClient:
                 "or the legacy service_role key)."
             )
         self.client: Client = create_client(url, key)
+        # supabase-py builds its PostgREST client lazily on first use; build
+        # it now, before worker threads (asyncio.to_thread) share the client.
+        _ = self.client.postgrest
         logger.info("Database client initialized")
 
     # ================================================================ items

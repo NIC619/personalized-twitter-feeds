@@ -170,10 +170,12 @@ class FeedbackMixin:
             await self._cancel_vote(item_id, restore_keyboard=False)
             self._item_votes.pop(item_id, None)
             username = self._tweet_authors.get(item_id)
-            await query.edit_message_reply_markup(
-                reply_markup=self._make_tweet_buttons(
+            await self._set_keyboard(
+                query.message.message_id,
+                self._make_tweet_buttons(
                     item_id, username, **await self._links_for(item_id, query),
-                )
+                ),
+                query=query,
             )
             logger.info(f"Feedback undone: item={item_id}")
 
@@ -194,11 +196,11 @@ class FeedbackMixin:
                     logger.error(f"Error toggling favorite author: {e}")
 
             label = f"⭐ @{username}" if state == "favorited" else f"⭐ Author"
-            await query.edit_message_reply_markup(
-                reply_markup=self._make_tweet_buttons(
-                    item_id, username, fav_label=label,
-                    **await self._links_for(item_id, query),
-                )
+            links = await self._links_for(item_id, query)
+            await self._set_keyboard(
+                query.message.message_id,
+                lambda: self._current_keyboard(item_id, username, fav_label=label, **links),
+                query=query,
             )
 
         # Handle mute author: "mute:{username}:{item_id}"
@@ -218,11 +220,11 @@ class FeedbackMixin:
                     logger.error(f"Error toggling mute author: {e}")
 
             label = f"🔇 @{username}" if state == "muted" else f"🔇 Mute"
-            await query.edit_message_reply_markup(
-                reply_markup=self._make_tweet_buttons(
-                    item_id, username, mute_label=label,
-                    **await self._links_for(item_id, query),
-                )
+            links = await self._links_for(item_id, query)
+            await self._set_keyboard(
+                query.message.message_id,
+                lambda: self._current_keyboard(item_id, username, mute_label=label, **links),
+                query=query,
             )
 
     def _remember_links(self, tweet: dict) -> tuple[Optional[str], Optional[str]]:
@@ -427,7 +429,12 @@ class FeedbackMixin:
             if write_failed:
                 await self._vote_failed(item_id, message_id, generation)
             elif grace:
-                await self._set_keyboard(message_id, voted_buttons(item_id, vote, undo=False))
+                # Only if this vote is still the current one when the edit is
+                # sent: a newer vote's keyboard must not be overwritten.
+                await self._set_keyboard(
+                    message_id, voted_buttons(item_id, vote, undo=False),
+                    item_id=item_id, generation=generation,
+                )
             return write_failed
 
         if grace:
@@ -452,6 +459,7 @@ class FeedbackMixin:
         await self._remove_reason_prompt(item_id)
         await self._set_keyboard(
             message_id, self._make_tweet_buttons(item_id, self._tweet_authors.get(item_id)),
+            item_id=item_id, generation=generation,
         )
         try:
             await self.application.bot.send_message(
@@ -474,9 +482,17 @@ class FeedbackMixin:
         return task
 
     async def _cancel_vote(self, item_id: str, restore_keyboard: bool = True) -> None:
-        """Cancel a pending (unsaved) vote and clean up its reason prompt."""
+        """Cancel a pending (unsaved) vote and clean up its reason prompt.
+
+        A vote whose write already started is not cancelled: the insert runs
+        in a worker thread and would commit anyway, untracked. Wait for it
+        instead, so whatever follows (a retraction, a new vote) sees its row.
+        """
         pending = self._pending_feedback.pop(item_id, None)
-        if pending:
+        if pending and pending.get("writing"):
+            await self._await_vote_write(pending["task"])
+            pending = None  # saved (or failed): nothing to restore
+        elif pending:
             pending["task"].cancel()
         self._pending_reasons.pop(item_id, None)
         await self._remove_reason_prompt(item_id)
@@ -486,16 +502,46 @@ class FeedbackMixin:
                 self._make_tweet_buttons(item_id, self._tweet_authors.get(item_id)),
             )
 
-    async def _set_keyboard(self, message_id: int, markup, query=None) -> None:
+    async def _set_keyboard(
+        self, message_id: int, markup, query=None,
+        item_id: Optional[str] = None, generation: Optional[int] = None,
+    ) -> None:
+        """Edit a message's keyboard. Edits to one message are serialised, so
+        they land in the order they were issued; with ``generation`` the edit
+        is dropped if that vote is no longer current by the time it would be
+        sent (a newer vote's keyboard wins). ``markup`` may be a callable,
+        rendered only once it is this edit's turn (from the state then)."""
+        entry = self._keyboard_locks.setdefault(message_id, [asyncio.Lock(), 0])
+        entry[1] += 1
         try:
-            if query is not None:
-                await query.edit_message_reply_markup(reply_markup=markup)
-            else:
-                await self.application.bot.edit_message_reply_markup(
-                    chat_id=self.chat_id, message_id=message_id, reply_markup=markup,
-                )
-        except Exception as e:
-            logger.debug(f"Keyboard update skipped for {message_id}: {e}")
+            async with entry[0]:
+                if generation is not None and self._vote_generation.get(item_id) != generation:
+                    return
+                if callable(markup):
+                    markup = markup()
+                try:
+                    if query is not None:
+                        await query.edit_message_reply_markup(reply_markup=markup)
+                    else:
+                        await self.application.bot.edit_message_reply_markup(
+                            chat_id=self.chat_id, message_id=message_id, reply_markup=markup,
+                        )
+                except Exception as e:
+                    logger.debug(f"Keyboard update skipped for {message_id}: {e}")
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0:
+                self._keyboard_locks.pop(message_id, None)
+
+    def _current_keyboard(self, item_id: str, username: Optional[str], **labels):
+        """The keyboard the item should show now: its vote (with Undo while
+        the undo window is open) if voted, else the vote/author buttons."""
+        vote = self._item_votes.get(item_id)
+        if vote is not None:
+            pending = self._pending_feedback.get(item_id)
+            undo = pending is not None and not pending.get("writing")
+            return voted_buttons(item_id, vote, undo=undo)
+        return self._make_tweet_buttons(item_id, username, **labels)
 
     def _vote_is_current(self, item_id: str, generation: Optional[int]) -> bool:
         """False once the vote was undone, retracted or re-cast since ``generation``."""

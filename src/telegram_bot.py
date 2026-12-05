@@ -4,7 +4,7 @@ import asyncio
 import html
 import logging
 import re
-from typing import Callable, Optional
+from typing import Awaitable, Callable, Optional
 
 import telegram.error
 from datetime import datetime
@@ -12,18 +12,20 @@ from datetime import datetime
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     CommandHandler,
     ConversationHandler,
     ContextTypes,
     MessageHandler,
     MessageReactionHandler,
+    TypeHandler,
     filters,
 )
 
 from src.content import parent_item_id
 from src.feedback_flow import Vote, quoted_item_id
-from src.webhook_server import make_app
+from src.webhook_server import WEBHOOK_PATH, make_app, webhook_secret
 from src.bot.admin import AdminMixin
 from src.bot.capture import CaptureMixin
 from src.bot.constants import (
@@ -78,6 +80,7 @@ class TelegramCurator(
         mark_sent_callback: Optional[Callable] = None,
         meh_callback: Optional[Callable] = None,
         redirect_base_url: Optional[str] = None,
+        owner_id: Optional[str] = None,
     ):
         """Initialize Telegram bot.
 
@@ -117,9 +120,19 @@ class TelegramCurator(
             mark_sent_callback: Async function(item_id, telegram_message_id) → None; persists
                 the message id for items sent outside the daily digest
             redirect_base_url: Public base URL for /r/<item_id> tracking links (None = direct links)
+            owner_id: User id allowed to act. Required when ``chat_id`` is a
+                group (negative id); a private chat is its owner already.
         """
         self.bot_token = bot_token
         self.chat_id = chat_id
+        self.owner_id = owner_id
+        if owner_id is None and str(chat_id).startswith("-"):
+            # Fail closed: in a group, the chat alone would let every member
+            # command and vote.
+            raise ValueError(
+                "TELEGRAM_CHAT_ID is a group chat: set TELEGRAM_OWNER_ID to your "
+                "Telegram user id so only you can command and vote."
+            )
         self.feedback_callback = feedback_callback
         self.favorite_author_callback = favorite_author_callback
         self.mute_author_callback = mute_author_callback
@@ -161,11 +174,13 @@ class TelegramCurator(
         self._closed_prompts: dict[int, None] = {}  # recently closed prompt msg ids (insertion-ordered)
         self._feed_list: dict[str, list[dict]] = {}  # chat_id → feeds shown by /feed list
         self._blockword_list: dict[str, list[str]] = {}  # chat_id → keyword list shown
+        self._keyboard_locks: dict[int, list] = {}  # message_id → [Lock, users]: ordered keyboard edits
         self._tasks: set[asyncio.Task] = set()  # background tasks (reason proposals)
         self._vote_generation: dict[str, int] = {}  # item_id → bumps on every (re)vote
         self._quoted_items: dict[str, str] = {}  # item_id → id of the tweet it quotes
         self._parent_items: dict[str, str] = {}  # item_id → id of the tweet it replies to
         self._links_known: set[str] = set()  # item_ids whose quoted/parent links were recorded
+        self._rejected_chats: set[str] = set()  # foreign chats already logged once
         logger.info("Telegram bot initialized")
 
     async def initialize(self) -> None:
@@ -205,6 +220,10 @@ class TelegramCurator(
         """Set up message and callback handlers."""
         if not self.application:
             raise RuntimeError("Application not initialized")
+
+        # Owner gate: runs before every other handler (group -1) and stops
+        # updates from any chat but ours, whatever their type.
+        self.application.add_handler(TypeHandler(Update, self._gate_owner), group=-1)
 
         # Command handlers
         self.application.add_handler(
@@ -321,6 +340,33 @@ class TelegramCurator(
 
         logger.info("Handlers set up")
 
+    def _is_owner_update(self, update: Update) -> bool:
+        """True if the update comes from the configured chat (and, when
+        ``owner_id`` is set, from that user; anonymous senders fail)."""
+        chat = update.effective_chat
+        if chat is None or str(chat.id) != str(self.chat_id):
+            return False
+        if self.owner_id is None:
+            return True
+        user = update.effective_user
+        return user is not None and str(user.id) == str(self.owner_id)
+
+    async def _gate_owner(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Drop updates from any chat but ``chat_id``. No reply: a stranger
+        learns nothing about the bot."""
+        if self._is_owner_update(update):
+            return
+        chat, user = update.effective_chat, update.effective_user
+        key = str(chat.id) if chat else "<none>"
+        if chat is not None and str(chat.id) == str(self.chat_id):
+            key = f"{key} user {user.id if user else '<anonymous>'}"
+        if key not in self._rejected_chats:
+            self._rejected_chats.add(key)
+            logger.warning(f"Ignoring updates from unauthorized chat {key}")
+        raise ApplicationHandlerStop
+
     async def _handle_start(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
@@ -426,6 +472,7 @@ class TelegramCurator(
         self,
         tweet_groups: list[list[dict]],
         delay_seconds: float = 1.0,
+        on_sent: Optional[Callable[[dict, int], Awaitable[None]]] = None,
     ) -> list[tuple[dict, Optional[int]]]:
         """Send grouped tweets with thread headers and rate limiting.
 
@@ -433,21 +480,22 @@ class TelegramCurator(
             tweet_groups: List of tweet groups (each group is a list of 1+
                          tweets sharing a conversation_id).
             delay_seconds: Delay between messages (default 1s)
+            on_sent: Awaited with (item, message_id) right after each item is
+                delivered, so progress is recorded item by item rather than
+                after the whole batch. Its errors are logged, not raised.
 
         Returns:
-            Flat list of (tweet, message_id) tuples for mark_item_sent.
+            Flat list of (tweet, message_id) tuples (message_id None = not sent).
         """
         total_tweets = sum(len(g) for g in tweet_groups)
         if not total_tweets:
             logger.warning("No tweets to send in digest")
             return []
 
-        # Send digest header
-        await self.application.bot.send_message(
-            chat_id=self.chat_id,
-            text=f"📰 <b>Daily Tweet Digest</b>\n\n"
-                 f"Found {total_tweets} relevant tweets for you today.",
-            parse_mode="HTML",
+        # Headers are decoration: a failed one must not abort the batch.
+        await self._send_header(
+            f"📰 <b>Daily Tweet Digest</b>\n\n"
+            f"Found {total_tweets} relevant tweets for you today."
         )
 
         results: list[tuple[dict, Optional[int]]] = []
@@ -456,11 +504,7 @@ class TelegramCurator(
         for group in tweet_groups:
             # Thread / conversation header for multi-tweet groups
             if len(group) > 1:
-                await self.application.bot.send_message(
-                    chat_id=self.chat_id,
-                    text=self._group_header(group),
-                    parse_mode="HTML",
-                )
+                await self._send_header(self._group_header(group))
                 await asyncio.sleep(delay_seconds)
 
             group_ids = {t["item_id"] for t in group}
@@ -471,6 +515,11 @@ class TelegramCurator(
                     hide_parent=parent_item_id(tweet) in group_ids,
                 )
                 results.append((tweet, message_id))
+                if message_id and on_sent:
+                    try:
+                        await on_sent(tweet, message_id)
+                    except Exception as e:
+                        logger.warning(f"Recording delivery of {tweet['item_id']} failed: {e}")
 
                 # Rate limit between tweets
                 if flat_index < total_tweets:
@@ -479,6 +528,14 @@ class TelegramCurator(
         sent_count = sum(1 for _, mid in results if mid)
         logger.info(f"Sent {sent_count} tweets in daily digest")
         return results
+
+    async def _send_header(self, text: str) -> None:
+        try:
+            await self.application.bot.send_message(
+                chat_id=self.chat_id, text=text, parse_mode="HTML",
+            )
+        except Exception as e:
+            logger.error(f"Error sending digest header: {e}")
 
     async def send_digest_footer(self, since: datetime, until: datetime) -> None:
         """Close a run with a one-tap "rest are meh" for everything sent in it."""
@@ -549,28 +606,28 @@ class TelegramCurator(
         """Start the bot in webhook mode.
 
         Runs our own HTTP server (see ``src/webhook_server.py``) so the same
-        port serves Telegram updates at ``/<token>`` and click-tracking
+        port serves Telegram updates at ``/telegram`` and click-tracking
         redirects at ``/r/<item_id>``.
 
         Args:
             webhook_url: Public HTTPS base URL Telegram will POST updates to
-                (e.g. https://app.up.railway.app). The bot token is appended
-                as the URL path so only Telegram can reach the endpoint.
+                (e.g. https://app.up.railway.app).
             port: Local port to bind the HTTP server on.
         """
         if not self.application:
             await self.initialize()
 
-        # Bot token as url_path acts as a shared secret between Telegram and us.
-        url_path = self.bot_token
-        full_url = f"{webhook_url.rstrip('/')}/{url_path}"
+        # The path carries no secret (it shows up in access logs); Telegram
+        # proves itself with the secret_token header instead.
+        secret = webhook_secret(self.bot_token)
+        full_url = f"{webhook_url.rstrip('/')}{WEBHOOK_PATH}"
 
-        logger.info(f"Starting webhook server on port {port}, url={webhook_url}/<token>")
-        app = make_app(self.application, url_path, self.resolve_open)
+        logger.info(f"Starting webhook server on port {port}, url={full_url}")
+        app = make_app(self.application, secret, self.resolve_open)
         server = app.listen(port, address="0.0.0.0")
         await self.application.start()
         await self.application.bot.set_webhook(
-            url=full_url, allowed_updates=Update.ALL_TYPES,
+            url=full_url, allowed_updates=Update.ALL_TYPES, secret_token=secret,
         )
 
         try:

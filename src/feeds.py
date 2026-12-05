@@ -17,6 +17,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from src.blog_fetcher import BlogFetcher, domain_of
+from src.http_policy import get_limited, make_client
 
 logger = logging.getLogger(__name__)
 
@@ -129,11 +130,7 @@ class FeedFetcher:
     """Discover feeds and fetch their new entries as items."""
 
     def __init__(self, blog_fetcher: Optional[BlogFetcher] = None, timeout: float = 30.0):
-        self._client = httpx.Client(
-            timeout=timeout,
-            follow_redirects=True,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; PersonalCurator/1.0)"},
-        )
+        self._client = make_client(timeout=timeout)
         self.blog_fetcher = blog_fetcher or BlogFetcher()
 
     def close(self) -> None:
@@ -141,7 +138,7 @@ class FeedFetcher:
 
     def _get(self, url: str) -> Optional[httpx.Response]:
         try:
-            response = self._client.get(url)
+            response = get_limited(self._client, url)
             response.raise_for_status()
             return response
         except httpx.HTTPError as e:

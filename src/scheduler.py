@@ -194,7 +194,45 @@ class DailyCurator:
         return written
 
     async def _curate_twitter(self, stats: dict) -> None:
-        """Steps 1-4: fetch, filter, score, save, send. Mutates ``stats``."""
+        """Steps 1-4: fetch, filter, score, save, send. Mutates ``stats``.
+
+        Steps 1-3 are blocking (X, feeds, Supabase, Claude) and run in a
+        worker thread so the bot keeps answering while a run is in progress;
+        only the Telegram sends run on the event loop.
+        """
+        filtered_tweets = await asyncio.to_thread(self._collect_and_score, stats)
+
+        # Step 4: Group by thread and send filtered tweets to Telegram
+        if filtered_tweets:
+            logger.info("Step 4: Sending filtered tweets to Telegram...")
+            tweet_groups = self._group_by_thread(filtered_tweets)
+            thread_count = sum(1 for g in tweet_groups if len(g) > 1)
+            if thread_count:
+                logger.info(
+                    f"Grouped into {len(tweet_groups)} groups "
+                    f"({thread_count} threads)"
+                )
+            sent_pairs = await self.telegram.send_daily_digest(
+                tweet_groups, on_sent=self._mark_sent,
+            )
+            stats["sent"] = sum(1 for _, msg_id in sent_pairs if msg_id)
+        else:
+            logger.info("No filtered tweets to send")
+
+    async def _mark_sent(self, item: dict, message_id: int) -> None:
+        """Record one delivery as soon as Telegram confirms it, so a failure
+        later in the batch cannot make ``--resend-unsent`` send it again."""
+        try:
+            await asyncio.to_thread(self.db.mark_item_sent, item["item_id"], message_id)
+        except Exception as e:
+            logger.warning(f"mark_item_sent failed for {item['item_id']}: {e}")
+
+    def _collect_and_score(self, stats: dict) -> list[dict]:
+        """Steps 1-3 (blocking): fetch, dedup, block, score, save.
+
+        Returns:
+            The items to send (passed threshold, plus exploration picks).
+        """
         # Step 1: Fetch tweets from Twitter
         logger.info("Step 1: Fetching tweets from Twitter...")
         tweets = self.twitter.fetch_timeline(
@@ -250,7 +288,7 @@ class DailyCurator:
 
         if not tweets:
             logger.info("No tweets to process")
-            return
+            return []
 
         stats["fetched"] = len(tweets)
 
@@ -266,7 +304,7 @@ class DailyCurator:
 
         if not new_tweets:
             logger.info("No new tweets to process")
-            return
+            return []
 
         # Step 1d: Load author tiers
         if not favorite_authors:
@@ -297,7 +335,7 @@ class DailyCurator:
 
         if not tweets_for_filtering:
             logger.info("No tweets remaining after keyword blocklist")
-            return
+            return []
 
         # Step 1f: Per-item nearest voted neighbours (RAG)
         neighbors: dict[str, list[dict]] = {}
@@ -385,40 +423,18 @@ class DailyCurator:
 
         self.db.save_items(list(tweet_map.values()))
         logger.info(f"Saved {len(tweet_map)} tweets to database")
-
-        # Step 4: Group by thread and send filtered tweets to Telegram
-        if filtered_tweets:
-            logger.info("Step 4: Sending filtered tweets to Telegram...")
-            tweet_groups = self._group_by_thread(filtered_tweets)
-            thread_count = sum(1 for g in tweet_groups if len(g) > 1)
-            if thread_count:
-                logger.info(
-                    f"Grouped into {len(tweet_groups)} groups "
-                    f"({thread_count} threads)"
-                )
-            sent_pairs = await self.telegram.send_daily_digest(tweet_groups)
-            stats["sent"] = len(sent_pairs)
-
-            # Mark tweets as sent
-            for tweet, msg_id in sent_pairs:
-                if msg_id:
-                    self.db.mark_item_sent(tweet["item_id"], msg_id)
-        else:
-            logger.info("No filtered tweets to send")
+        return filtered_tweets
 
     async def resend_unsent(self, hours: int = 48) -> int:
         """Deliver items that passed the filter but never reached Telegram
         (a run that failed mid-send). Returns the number sent."""
-        items = self.db.get_unsent_filtered(hours=hours)
+        items = await asyncio.to_thread(self.db.get_unsent_filtered, hours=hours)
         if not items:
             logger.info("No unsent filtered items")
             return 0
         logger.info(f"Resending {len(items)} unsent items from the last {hours}h")
         groups = self._group_by_thread(items)
-        sent_pairs = await self.telegram.send_daily_digest(groups)
-        for item, msg_id in sent_pairs:
-            if msg_id:
-                self.db.mark_item_sent(item["item_id"], msg_id)
+        sent_pairs = await self.telegram.send_daily_digest(groups, on_sent=self._mark_sent)
         return sum(1 for _, m in sent_pairs if m)
 
     async def process_inbox(self) -> dict:
@@ -459,12 +475,8 @@ class DailyCurator:
                 if pending:
                     sent_pairs = await self.telegram.send_issue_digest(
                         result["title"], pending, total=result["entries"],
+                        on_sent=self._mark_sent,
                     )
-                    for item, msg_id in sent_pairs:
-                        try:
-                            self.db.mark_item_sent(item["item_id"], msg_id)
-                        except Exception as e:
-                            logger.warning(f"mark_item_sent failed for {item['item_id']}: {e}")
                     summary["sent"] += len(sent_pairs)
                     if len(sent_pairs) < len(pending):
                         logger.warning(
@@ -805,35 +817,39 @@ async def feedback_handler(
     Raises:
         Whatever the insert raised, so the caller knows the vote wasn't saved.
     """
-    try:
-        row = db.save_signal(
-            item_id=item_id,
-            kind="vote",
-            value=vote,
-            strength=strength,
-            reason=notes,
-            source=source,
-            telegram_message_id=telegram_message_id,
-        )
-        logger.info(
-            f"Saved vote: item={item_id}, vote={vote}, strength={strength}, "
-            f"source={source}, notes={notes}"
-        )
-    except Exception as e:
-        logger.error(f"Error saving vote: {e}")
-        raise
-    signal_id = row.get("id") if isinstance(row, dict) else None
-
-    # Embed the item for RAG (skip if already embedded)
-    if embedding_manager and embedding_manager.enabled:
+    # Blocking (Supabase, OpenAI): off the event loop that serves Telegram.
+    def _persist() -> Optional[int]:
         try:
-            if not db.has_embedding(item_id):
-                item = db.get_item(item_id)
-                if item and item.get("text"):
-                    embedding = embedding_manager.generate_embedding(item["text"])
-                    if embedding:
-                        db.save_embedding(item_id, embedding)
-                        logger.info(f"Embedded voted item {item_id} for RAG")
+            row = db.save_signal(
+                item_id=item_id,
+                kind="vote",
+                value=vote,
+                strength=strength,
+                reason=notes,
+                source=source,
+                telegram_message_id=telegram_message_id,
+            )
+            logger.info(
+                f"Saved vote: item={item_id}, vote={vote}, strength={strength}, "
+                f"source={source}, notes={notes}"
+            )
         except Exception as e:
-            logger.warning(f"Failed to embed voted item {item_id}: {e}")
-    return signal_id
+            logger.error(f"Error saving vote: {e}")
+            raise
+        signal_id = row.get("id") if isinstance(row, dict) else None
+
+        # Embed the item for RAG (skip if already embedded)
+        if embedding_manager and embedding_manager.enabled:
+            try:
+                if not db.has_embedding(item_id):
+                    item = db.get_item(item_id)
+                    if item and item.get("text"):
+                        embedding = embedding_manager.generate_embedding(item["text"])
+                        if embedding:
+                            db.save_embedding(item_id, embedding)
+                            logger.info(f"Embedded voted item {item_id} for RAG")
+            except Exception as e:
+                logger.warning(f"Failed to embed voted item {item_id}: {e}")
+        return signal_id
+
+    return await asyncio.to_thread(_persist)
