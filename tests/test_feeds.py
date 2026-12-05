@@ -6,6 +6,13 @@ import pytest
 
 from src.feeds import FeedFetcher, find_feed_links, parse_feed
 
+
+@pytest.fixture(autouse=True)
+def _plain_get(monkeypatch):
+    """Tests stub ``client.get``; route the size-limited fetch through it."""
+    monkeypatch.setattr("src.feeds.get_limited", lambda client, url: client.get(url))
+
+
 RSS = """<?xml version="1.0"?>
 <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
 <channel>

@@ -21,10 +21,15 @@ class Settings(BaseSettings):
     # Telegram Bot
     telegram_bot_token: str = Field(..., description="Telegram bot token")
     telegram_chat_id: str = Field(..., description="Telegram chat ID")
+    telegram_owner_id: Optional[str] = Field(
+        default=None,
+        description="Your Telegram user id. Required when TELEGRAM_CHAT_ID is a "
+                    "group: only this user may command the bot, tap or react.",
+    )
 
     # Supabase
     supabase_url: str = Field(..., description="Supabase project URL")
-    supabase_key: str = Field(..., description="Supabase anon key")
+    supabase_key: str = Field(..., description="Supabase secret (service_role) key; never the anon/publishable key")
 
     # Configuration
     fetch_hours: int = Field(default=24, description="Hours to look back for tweets")

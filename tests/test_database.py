@@ -571,3 +571,27 @@ class TestLatestVoteTiebreak:
         db.update_latest_vote_reason("42", "why")
         eqs.order.assert_called_once_with("created_at", desc=True)
         eqs.order.return_value.order.assert_called_once_with("id", desc=True)
+
+class TestPublicKeyGuard:
+    @staticmethod
+    def _jwt(role):
+        import base64, json as _json
+        enc = lambda d: base64.urlsafe_b64encode(_json.dumps(d).encode()).rstrip(b"=").decode()
+        return f"{enc({'alg': 'HS256'})}.{enc({'role': role, 'iss': 'supabase'})}.sig"
+
+    def test_detects_public_keys(self):
+        from src.database import is_public_key
+        assert is_public_key("sb_publishable_abc")
+        assert is_public_key(self._jwt("anon"))
+
+    def test_accepts_secret_keys(self):
+        from src.database import is_public_key
+        assert not is_public_key("sb_secret_abc")
+        assert not is_public_key(self._jwt("service_role"))
+        assert not is_public_key("fake-key")
+        assert not is_public_key("a.!!!.c")
+
+    def test_client_refuses_anon_key(self):
+        from src.database import DatabaseClient
+        with pytest.raises(ValueError, match="secret key"):
+            DatabaseClient(url="https://fake.supabase.co", key=self._jwt("anon"))

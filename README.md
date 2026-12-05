@@ -80,7 +80,7 @@ cp .env.example .env
      them yourself once you are happy. All migrations are idempotent.
 3. Get your credentials from Settings > API:
   - `SUPABASE_URL`: Project URL
-  - `SUPABASE_KEY`: anon/public key
+  - `SUPABASE_KEY`: secret key (`sb_secret_...`, or the legacy `service_role` key). Not the anon/publishable key: the schema grants it nothing
 
 ### 6. Configure .env
 
@@ -103,7 +103,7 @@ TELEGRAM_CHAT_ID=your_chat_id
 
 # Supabase
 SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_KEY=your_anon_key
+SUPABASE_KEY=your_secret_key
 
 # Configuration (optional - defaults shown)
 FETCH_HOURS=24

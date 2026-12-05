@@ -96,7 +96,8 @@ class TestIsHttpUrl:
 
 
 class TestBlogFetcher:
-    @patch("src.blog_fetcher.httpx.Client")
+    @patch("src.blog_fetcher.get_limited", lambda client, url: client.get(url))
+    @patch("src.blog_fetcher.make_client")
     def test_fetch_blog_post_success(self, mock_client_cls):
         from src.blog_fetcher import BlogFetcher
 
@@ -131,7 +132,8 @@ class TestBlogFetcher:
         assert post["is_retweet"] is False
         assert post["url"] == "https://ethresear.ch/t/test-post/123"
 
-    @patch("src.blog_fetcher.httpx.Client")
+    @patch("src.blog_fetcher.get_limited", lambda client, url: client.get(url))
+    @patch("src.blog_fetcher.make_client")
     def test_fetch_blog_post_failure(self, mock_client_cls):
         from src.blog_fetcher import BlogFetcher
         import httpx
@@ -144,7 +146,8 @@ class TestBlogFetcher:
         post = fetcher.fetch_blog_post("https://example.com/bad")
         assert post is None
 
-    @patch("src.blog_fetcher.httpx.Client")
+    @patch("src.blog_fetcher.get_limited", lambda client, url: client.get(url))
+    @patch("src.blog_fetcher.make_client")
     def test_blog_post_dict_compatible_with_pipeline(self, mock_client_cls):
         """Verify the returned dict has all fields needed by the tweet pipeline."""
         from src.blog_fetcher import BlogFetcher
