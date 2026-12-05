@@ -500,3 +500,28 @@ class TestXUsers:
         assert [r["user_id"] for r in records] == ["1"]
         assert records[0]["updated_at"]
         assert db.client.table.return_value.upsert.call_args[1] == {"on_conflict": "user_id"}
+
+
+class TestPublicKeyGuard:
+    @staticmethod
+    def _jwt(role):
+        import base64, json as _json
+        enc = lambda d: base64.urlsafe_b64encode(_json.dumps(d).encode()).rstrip(b"=").decode()
+        return f"{enc({'alg': 'HS256'})}.{enc({'role': role, 'iss': 'supabase'})}.sig"
+
+    def test_detects_public_keys(self):
+        from src.database import is_public_key
+        assert is_public_key("sb_publishable_abc")
+        assert is_public_key(self._jwt("anon"))
+
+    def test_accepts_secret_keys(self):
+        from src.database import is_public_key
+        assert not is_public_key("sb_secret_abc")
+        assert not is_public_key(self._jwt("service_role"))
+        assert not is_public_key("fake-key")
+        assert not is_public_key("a.!!!.c")
+
+    def test_client_refuses_anon_key(self):
+        from src.database import DatabaseClient
+        with pytest.raises(ValueError, match="secret key"):
+            DatabaseClient(url="https://fake.supabase.co", key=self._jwt("anon"))
