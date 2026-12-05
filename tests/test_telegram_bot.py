@@ -1660,3 +1660,137 @@ class TestParentTweetVote:
         kwargs = vote_bot.application.bot.send_message.call_args[1]
         assert "┃ The original proposal" in kwargs["text"]
         assert kwargs["reply_markup"].inline_keyboard[-1][0].callback_data == "qt:3"
+
+
+# --- owner gate ---
+
+class TestOwnerGate:
+    @staticmethod
+    def _update(chat_id):
+        from unittest.mock import MagicMock
+        upd = MagicMock()
+        upd.effective_chat = MagicMock(id=chat_id) if chat_id is not None else None
+        return upd
+
+    def test_owner_passes(self, bot):
+        asyncio.run(bot._gate_owner(self._update(12345), None))
+
+    def test_int_vs_str_chat_id(self, bot):
+        assert bot._is_owner_update(self._update(12345))
+        assert not bot._is_owner_update(self._update(123456))
+
+    def test_foreign_chat_stopped(self, bot):
+        from telegram.ext import ApplicationHandlerStop
+        with pytest.raises(ApplicationHandlerStop):
+            asyncio.run(bot._gate_owner(self._update(999), None))
+
+    def test_chatless_update_stopped(self, bot):
+        from telegram.ext import ApplicationHandlerStop
+        with pytest.raises(ApplicationHandlerStop):
+            asyncio.run(bot._gate_owner(self._update(None), None))
+
+    def test_foreign_chat_logged_once(self, bot, caplog):
+        from telegram.ext import ApplicationHandlerStop
+        for _ in range(3):
+            with pytest.raises(ApplicationHandlerStop):
+                asyncio.run(bot._gate_owner(self._update(999), None))
+        assert sum("unauthorized chat 999" in r.message for r in caplog.records) == 1
+
+
+class TestOwnerGateDispatch:
+    """End-to-end through python-telegram-bot's dispatcher: the gate must stop
+    commands, callbacks and reactions from other chats before any handler."""
+
+    def _run(self, bot, update_json):
+        from telegram import Update, User
+        from telegram.ext import Application
+
+        async def go():
+            bot.application = Application.builder().token("123:fake").build()
+            bot.setup_handlers()
+            # Skip network initialisation (get_me) but let dispatch run.
+            ptb_bot = bot.application.bot
+            ptb_bot._bot_user = User(id=1, is_bot=True, first_name="b", username="b")
+            ptb_bot._initialized = True
+            bot.application._initialized = True
+            update = Update.de_json(update_json, bot.application.bot)
+            await bot.application.process_update(update)
+        asyncio.run(go())
+
+    def _spy(self, bot, monkeypatch):
+        calls = []
+        for name in ("_handle_stats", "_handle_feedback", "_handle_reaction",
+                     "_handle_default_message", "_handle_feed"):
+            async def rec(update, context, _n=name):
+                calls.append(_n)
+            monkeypatch.setattr(bot, name, rec)
+        return calls
+
+    @staticmethod
+    def _msg(chat_id, text):
+        ent = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}] if text.startswith("/") else []
+        return {"message_id": 1, "date": 0, "text": text, "entities": ent,
+                "chat": {"id": chat_id, "type": "private"},
+                "from": {"id": chat_id, "is_bot": False, "first_name": "x"}}
+
+    @pytest.mark.parametrize("chat,expected", [(999, []), (12345, ["_handle_stats"])])
+    def test_command(self, bot, monkeypatch, chat, expected):
+        calls = self._spy(bot, monkeypatch)
+        self._run(bot, {"update_id": 1, "message": self._msg(chat, "/stats")})
+        assert calls == expected
+
+    @pytest.mark.parametrize("chat,expected", [(999, []), (12345, ["_handle_default_message"])])
+    def test_plain_text(self, bot, monkeypatch, chat, expected):
+        calls = self._spy(bot, monkeypatch)
+        self._run(bot, {"update_id": 2, "message": self._msg(chat, "hello")})
+        assert calls == expected
+
+    @pytest.mark.parametrize("chat,expected", [(999, []), (12345, ["_handle_feedback"])])
+    def test_callback(self, bot, monkeypatch, chat, expected):
+        calls = self._spy(bot, monkeypatch)
+        self._run(bot, {"update_id": 3, "callback_query": {
+            "id": "q", "chat_instance": "c", "data": "up:1",
+            "from": {"id": chat, "is_bot": False, "first_name": "x"},
+            "message": self._msg(chat, "item"),
+        }})
+        assert calls == expected
+
+    @pytest.mark.parametrize("chat,expected", [(999, []), (12345, ["_handle_reaction"])])
+    def test_reaction(self, bot, monkeypatch, chat, expected):
+        calls = self._spy(bot, monkeypatch)
+        self._run(bot, {"update_id": 4, "message_reaction": {
+            "chat": {"id": chat, "type": "private"}, "message_id": 1, "date": 0,
+            "user": {"id": chat, "is_bot": False, "first_name": "x"},
+            "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "👍"}],
+        }})
+        assert calls == expected
+
+
+class TestOwnerUserInGroup:
+    @staticmethod
+    def _update(chat_id, user_id):
+        upd = MagicMock()
+        upd.effective_chat = SimpleNamespace(id=chat_id)
+        upd.effective_user = SimpleNamespace(id=user_id) if user_id is not None else None
+        return upd
+
+    def test_group_without_owner_refuses_to_start(self):
+        with pytest.raises(ValueError, match="TELEGRAM_OWNER_ID"):
+            TelegramCurator(bot_token="fake:token", chat_id="-100")
+
+    def test_private_chat_needs_no_owner(self):
+        bot = TelegramCurator(bot_token="fake:token", chat_id="12345")
+        assert bot._is_owner_update(self._update(12345, 12345))
+
+    def test_group_with_owner_admits_only_owner(self):
+        bot = TelegramCurator(bot_token="fake:token", chat_id="-100", owner_id="7")
+        assert bot._is_owner_update(self._update(-100, 7))
+        assert not bot._is_owner_update(self._update(-100, 5))
+        assert not bot._is_owner_update(self._update(-100, None))  # anonymous reaction
+        assert not bot._is_owner_update(self._update(-200, 7))  # owner, wrong chat
+
+    def test_member_rejection_stops_dispatch(self):
+        from telegram.ext import ApplicationHandlerStop
+        bot = TelegramCurator(bot_token="fake:token", chat_id="-100", owner_id="7")
+        with pytest.raises(ApplicationHandlerStop):
+            asyncio.run(bot._gate_owner(self._update(-100, 5), None))
