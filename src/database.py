@@ -302,6 +302,7 @@ class DatabaseClient:
             .eq("item_id", item_id)
             .eq("kind", "vote")
             .order("created_at", desc=True)
+            .order("id", desc=True)  # same tiebreak as set_vote_reason_if_latest
             .limit(1)
             .execute()
         )
@@ -332,6 +333,7 @@ class DatabaseClient:
                 .eq("item_id", item_id)
                 .eq("kind", "vote")
                 .order("created_at", desc=True)
+                .order("id", desc=True)  # same tiebreak as set_vote_reason_if_latest
                 .limit(1)
                 .execute()
             )
@@ -350,9 +352,51 @@ class DatabaseClient:
             logger.error(f"Error updating vote reason: {e}")
             raise
 
-    def update_vote_reason(self, signal_id: int, reason: str) -> bool:
-        """Attach a reason to one specific vote row. True if it still exists."""
+    def link_reason_prompt(self, signal_id: int, chat_id: int, prompt_message_id: int) -> None:
+        """Record which Telegram reason prompt (chat, message) belongs to a vote row.
+        Message ids are only unique within a chat, hence both."""
+        self.client.table("signals").update(
+            {"prompt_chat_id": chat_id, "prompt_message_id": prompt_message_id}
+        ).eq("id", signal_id).eq("kind", "vote").execute()
+
+    def get_vote_by_prompt(self, chat_id: int, prompt_message_id: int) -> Optional[dict]:
+        """The vote row a reason prompt was linked to, or None (never linked,
+        or the row was deleted). ``is_latest``: still the item's latest vote.
+        Errors propagate: a failed lookup is not "no link"."""
+        res = (
+            self.client.table("signals")
+            .select("id,item_id,value,strength,telegram_message_id")
+            .eq("prompt_chat_id", chat_id)
+            .eq("prompt_message_id", prompt_message_id)
+            .eq("kind", "vote")
+            .order("created_at", desc=True)
+            .order("id", desc=True)  # same tiebreak as set_vote_reason_if_latest
+            .limit(1)
+            .execute()
+        )
+        if not res.data:
+            return None
+        row = dict(res.data[0])
+        row["is_latest"] = self._latest_vote_id(row["item_id"]) == row["id"]
+        return row
+
+    def update_vote_reason(
+        self, signal_id: int, reason: str, latest_for: Optional[str] = None,
+    ) -> bool:
+        """Attach a reason to one specific vote row. True if it still exists.
+
+        With ``latest_for`` (an item id) the row must also still be that
+        item's latest vote: a newer vote (from another process, e.g. the MCP
+        server) supersedes the prompt the reason was typed into.
+        """
         try:
+            if latest_for is not None:
+                # One conditional UPDATE server-side: a check here followed by
+                # an update could be split by a newer vote.
+                res = self.client.rpc("set_vote_reason_if_latest", {
+                    "p_signal_id": signal_id, "p_item_id": latest_for, "p_reason": reason,
+                }).execute()
+                return res.data is True
             res = (
                 self.client.table("signals").update({"reason": reason})
                 .eq("id", signal_id).eq("kind", "vote").execute()

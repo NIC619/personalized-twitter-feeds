@@ -72,6 +72,14 @@ idempotent. Phase 3 (`2026-10-31_phase3_items.sql`) creates `items`, `signals`,
 `item_embeddings`, `preference_profiles` and copies the legacy tables into them;
 the code only reads the new tables from that version on. Phase 4 (`2026-10-31_phase4_feeds.sql`) adds the `feeds` table.
 
+`2026-12-05_reason_prompt_link.sql` adds `signals.prompt_chat_id` /
+`prompt_message_id`, which tie each reason prompt to its exact vote row so ✅ /
+✏️ / replies work after a restart. It also adds the server-only RPC
+`set_vote_reason_if_latest`, which writes a recovered prompt's reason only if
+that vote is still the item's latest (one conditional `UPDATE`). Run it **before** deploying that version:
+a failed link lookup is treated as retryable (never a guess), so without the
+columns every prompt recovered after a restart would answer "try again".
+
 `2026-12-05_server_key_only.sql` removes all public (anon) access. Run it
 **after** switching `SUPABASE_KEY` to the secret key everywhere (Railway, every
 local `.env` used by scripts or the MCP server) and redeploying; running it

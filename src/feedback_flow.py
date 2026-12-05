@@ -158,12 +158,55 @@ def reason_prompt_text(vote: Vote, proposal: str) -> str:
     return f"{vote_label(vote)} {verb} because: <i>{proposal}</i>?"
 
 
-def reason_prompt_buttons(item_id: str) -> InlineKeyboardMarkup:
+def reason_prompt_buttons(item_id: str, voted_message_id: Optional[int] = None) -> InlineKeyboardMarkup:
+    """✅ / ✏️ / Skip. ``voted_message_id`` (the message the vote was cast
+    on) rides along so a typed reply, which only shows the prompt, can still
+    be tied to its exact vote after a restart. Max ~41 bytes of the 64."""
+    suffix = f":{voted_message_id}" if voted_message_id is not None else ""
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅", callback_data=f"rsn_ok:{item_id}"),
-        InlineKeyboardButton("✏️ Edit", callback_data=f"rsn_edit:{item_id}"),
-        InlineKeyboardButton("✖ Skip", callback_data=f"rsn_skip:{item_id}"),
+        InlineKeyboardButton("✅", callback_data=f"rsn_ok:{item_id}{suffix}"),
+        InlineKeyboardButton("✏️ Edit", callback_data=f"rsn_edit:{item_id}{suffix}"),
+        InlineKeyboardButton("✖ Skip", callback_data=f"rsn_skip:{item_id}{suffix}"),
     ]])
+
+
+REASON_ACTIONS = ("rsn_ok", "rsn_edit", "rsn_skip")
+
+
+def parse_reason_callback(data: str) -> Optional[tuple[str, str, Optional[int]]]:
+    """``rsn_<action>:{item_id}[:{voted_message_id}]`` → (action, item_id, id).
+
+    Item ids never contain ":" (tweet ids, blog_/note_ hashes); prompts sent
+    before the message id was added carry only the item id.
+    """
+    action, sep, rest = data.partition(":")
+    if action not in REASON_ACTIONS or not sep or not rest:
+        return None
+    item_id, sep, tail = rest.rpartition(":")
+    if sep and tail.isdigit() and item_id:
+        return action, item_id, int(tail)
+    return action, rest, None
+
+
+# Appended (not substituted) when ✏️ is tapped, so the prompt still parses
+# and can be recovered after a restart.
+REASON_EDIT_SUFFIX = "\n✏️ Reply to this message with your reason."
+
+
+def reason_edit_text(vote: Vote, proposal: str) -> str:
+    return reason_prompt_text(vote, proposal) + REASON_EDIT_SUFFIX
+
+
+def prompt_target(message) -> Optional[tuple[str, Optional[int]]]:
+    """(item_id, voted_message_id) from a reason prompt's inline keyboard."""
+    markup = getattr(message, "reply_markup", None)
+    for row in getattr(markup, "inline_keyboard", None) or ():
+        for button in row:
+            data = getattr(button, "callback_data", None)
+            parsed = parse_reason_callback(data) if isinstance(data, str) else None
+            if parsed:
+                return parsed[1], parsed[2]
+    return None
 
 
 def reason_done_text(vote: Vote, reason: str) -> str:
@@ -184,8 +227,11 @@ def parse_reason_prompt(text: Optional[str]) -> Optional[tuple[Vote, str]]:
     Inverse of ``reason_prompt_text`` as Telegram returns it (HTML stripped),
     so a prompt sent before a restart can still be confirmed.
     Only an exact prompt matches: a recognised heading and the final "?".
-    A completed ("🔥 ✅ …"), skipped or ✏️ message returns None.
+    A prompt in ✏️ mode (``reason_edit_text``) parses like the open one.
+    A completed ("🔥 ✅ …") or skipped message returns None.
     """
+    if text and text.endswith(REASON_EDIT_SUFFIX):
+        text = text[: -len(REASON_EDIT_SUFFIX)]
     if not text or not text.endswith("?"):
         return None
     head, sep, proposal = text.partition(" because: ")

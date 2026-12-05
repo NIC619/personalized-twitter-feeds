@@ -79,6 +79,8 @@ class TelegramCurator(
         lookup_message_callback: Optional[Callable] = None,
         mark_sent_callback: Optional[Callable] = None,
         meh_callback: Optional[Callable] = None,
+        link_prompt_callback: Optional[Callable] = None,
+        prompt_vote_callback: Optional[Callable] = None,
         redirect_base_url: Optional[str] = None,
         owner_id: Optional[str] = None,
     ):
@@ -119,6 +121,10 @@ class TelegramCurator(
                 unopened item sent in that window as skipped ("rest are meh")
             mark_sent_callback: Async function(item_id, telegram_message_id) → None; persists
                 the message id for items sent outside the daily digest
+            link_prompt_callback: Async function(signal_id, prompt_message_id) → None;
+                records which vote row a reason prompt belongs to
+            prompt_vote_callback: Async function(prompt_message_id) → {id, item_id, ...}
+                or None; the vote row linked to a prompt (restart recovery)
             redirect_base_url: Public base URL for /r/<item_id> tracking links (None = direct links)
             owner_id: User id allowed to act. Required when ``chat_id`` is a
                 group (negative id); a private chat is its owner already.
@@ -159,6 +165,8 @@ class TelegramCurator(
         self.lookup_message_callback = lookup_message_callback
         self.mark_sent_callback = mark_sent_callback
         self.meh_callback = meh_callback
+        self.link_prompt_callback = link_prompt_callback
+        self.prompt_vote_callback = prompt_vote_callback
         self.redirect_base_url = redirect_base_url
         self.application: Optional[Application] = None
         self._pending_feedback: dict[str, dict] = {}  # item_id → pending save info
@@ -171,6 +179,7 @@ class TelegramCurator(
         self._prompt_meta: dict[str, "PromptMeta"] = {}  # item_id → which vote its prompt is for
         self._vote_signals: dict[str, tuple[int, Optional[int], bool]] = {}  # item_id → (generation, inserted row id, insert failed)
         self._staged_prompts: dict[str, int] = {}  # item_id → prompt msg whose reason rides the pending save
+        self._linked_prompts: set[int] = set()  # prompt msg ids already linked to their vote row
         self._closed_prompts: dict[int, None] = {}  # recently closed prompt msg ids (insertion-ordered)
         self._feed_list: dict[str, list[dict]] = {}  # chat_id → feeds shown by /feed list
         self._blockword_list: dict[str, list[str]] = {}  # chat_id → keyword list shown
