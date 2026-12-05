@@ -17,6 +17,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from src.content import generate_blog_id
+from src.http_policy import get_limited, make_client, resolve_final_url
 
 logger = logging.getLogger(__name__)
 
@@ -74,13 +75,7 @@ class BlogFetcher:
     """Fetches and normalises articles and pages."""
 
     def __init__(self):
-        self._client = httpx.Client(
-            timeout=REQUEST_TIMEOUT,
-            follow_redirects=True,
-            headers={
-                "User-Agent": "Mozilla/5.0 (compatible; PersonalCurator/1.0)",
-            },
-        )
+        self._client = make_client(timeout=REQUEST_TIMEOUT)
 
     def close(self) -> None:
         """Close the underlying HTTP client."""
@@ -91,7 +86,7 @@ class BlogFetcher:
     def fetch_blog_post(self, url: str) -> dict | None:
         """Fetch a single article and return a normalised item dict."""
         try:
-            response = self._client.get(url)
+            response = get_limited(self._client, url)
             response.raise_for_status()
         except httpx.HTTPError as e:
             logger.error(f"Error fetching blog post {url}: {e}")
@@ -149,7 +144,7 @@ class BlogFetcher:
         """Fill in the article body (and author) by fetching the post's URL."""
         url = post["url"]
         try:
-            response = self._client.get(url)
+            response = get_limited(self._client, url)
             response.raise_for_status()
         except httpx.HTTPError as e:
             logger.warning(f"Could not fetch article content for {url}: {e}")
@@ -182,7 +177,7 @@ class BlogFetcher:
             {url, title, text} or None.
         """
         try:
-            response = self._client.get(url)
+            response = get_limited(self._client, url)
             response.raise_for_status()
         except httpx.HTTPError as e:
             logger.error(f"Error fetching page {url}: {e}")
@@ -198,15 +193,10 @@ class BlogFetcher:
     def resolve_url(self, url: str) -> str | None:
         """Resolve a potentially click-tracked URL to its final destination."""
         try:
-            response = self._client.head(url)
-            return str(response.url)
-        except httpx.HTTPError:
-            try:
-                response = self._client.get(url)
-                return str(response.url)
-            except httpx.HTTPError as e:
-                logger.warning(f"Could not resolve URL {url}: {e}")
-                return None
+            return resolve_final_url(self._client, url)
+        except httpx.HTTPError as e:
+            logger.warning(f"Could not resolve URL {url}: {e}")
+            return None
 
     # -------------------------------------------------------------- helpers
 

@@ -138,3 +138,20 @@ class TestAcknowledge:
         f = MailboxFetcher("imap.x", "u", "p", imap_factory=lambda: imap)
         f.fetch_unseen(); f.mark_seen("1")
         assert not imap.closed
+
+
+class TestTlsVerification:
+    def test_default_connection_verifies_certificates(self, monkeypatch):
+        import ssl
+        seen = {}
+
+        def fake_imap(host, port, ssl_context=None):
+            seen["ctx"] = ssl_context
+            return MagicMock()
+
+        monkeypatch.setattr("src.email_ingest.imaplib.IMAP4_SSL", fake_imap)
+        MailboxFetcher("imap.example.com", "u", "p")._imap_factory()
+        ctx = seen["ctx"]
+        assert ctx is not None
+        assert ctx.verify_mode == ssl.CERT_REQUIRED
+        assert ctx.check_hostname is True

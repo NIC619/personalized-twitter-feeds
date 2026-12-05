@@ -26,6 +26,7 @@ This project deploys as a single always-on **Web** service on Railway. One proce
 | `ANTHROPIC_API_KEY` | console.anthropic.com |
 | `TELEGRAM_BOT_TOKEN` | @BotFather |
 | `TELEGRAM_CHAT_ID` | your Telegram chat id |
+| `TELEGRAM_OWNER_ID` | required if `TELEGRAM_CHAT_ID` is a group (the bot won't start otherwise): your user id, so other members can't command or vote. Not needed for a private chat. |
 | `SUPABASE_URL` | Supabase project settings |
 | `SUPABASE_KEY` | Supabase project settings (anon key) |
 | `OPENAI_API_KEY` | *Optional.* Required only if `RAG_ENABLED=true`. |
@@ -44,7 +45,7 @@ This project deploys as a single always-on **Web** service on Railway. One proce
 - `FEED_MAX_ENTRIES_PER_RUN` (default `10`)
 - `EMAIL_IMAP_HOST`, `EMAIL_IMAP_USER`, `EMAIL_IMAP_PASSWORD` (all three enable newsletter email ingestion), `EMAIL_IMAP_FOLDER` (default `INBOX`), `EMAIL_MAX_PER_RUN` (default `10`), `EMAIL_DELETE_PROCESSED` (default `false`)
 - `PROFILE_SOURCE` (default `compiled`), `PROFILE_COMPILE_WEEKDAY` (default `sunday`, runs at `SCHEDULE_HOUR`:30)
-- `REDIRECT_BASE_URL` (defaults to `WEBHOOK_URL`) — base for `/r/<item_id>` click-tracking links served by the bot's own HTTP server, which also serves the Telegram webhook at `/<token>` and `/health`
+- `REDIRECT_BASE_URL` (defaults to `WEBHOOK_URL`) — base for `/r/<item_id>` click-tracking links served by the bot's own HTTP server, which also serves the Telegram webhook at `/telegram` and `/health`
 - Removed (ignored if still set): `CONTROL_PROMPT`, `AB_TEST_ENABLED`, `AB_TEST_EXPERIMENT_ID`, `AB_TEST_CHALLENGER_PROMPT`
 
 ### Timezone: `SCHEDULE_TIMEZONE` vs Railway's `TZ`
@@ -55,6 +56,10 @@ There are two separate timezone concerns — keep them in mind:
 2. **Container local time** — controlled by Railway's `TZ` env var. Affects log timestamps and any `datetime.now()` calls without a tz. Railway containers default to **UTC**. If you want log timestamps to match your local clock, set `TZ=Asia/Taipei` (or whatever you prefer) as a Railway env var. This is cosmetic — it does **not** affect the curation schedule.
 
 Recommended: set **both** to the same value to avoid confusion.
+
+### Access control
+- The bot only acts on updates from `TELEGRAM_CHAT_ID`. Commands, button taps, replies and reactions from any other chat are dropped before any handler runs (logged once per chat as `Ignoring updates from unauthorized chat …`). In a group chat, `TELEGRAM_OWNER_ID` is required so only you can act; the bot refuses to start without it.
+- The webhook lives at `/telegram`. Telegram proves each request with the `X-Telegram-Bot-Api-Secret-Token` header; the secret is derived from `TELEGRAM_BOT_TOKEN`, so there is nothing extra to configure and rotating the token rotates it too. Requests without it get `403`. Deploys before December 2026 used the bot token as the URL path, which ends up in access logs: if any such log could have been read by someone else, rotate the token in @BotFather.
 
 ### Reactions
 The webhook is registered with `allowed_updates=ALL_TYPES` so emoji reactions on sent items reach the bot. If you ever registered the webhook by hand, redeploying re-registers it with the right update types.

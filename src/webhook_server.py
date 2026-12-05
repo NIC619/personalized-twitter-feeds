@@ -5,9 +5,10 @@ also serve ``/r/<item_id>`` links. Opening such a link records an "open"
 signal for the item and redirects to the real URL.
 """
 
+import hashlib
+import hmac
 import json
 import logging
-import re
 from collections import OrderedDict
 from typing import Awaitable, Callable, Optional
 
@@ -16,6 +17,22 @@ from telegram import Update
 from telegram.ext import Application
 
 logger = logging.getLogger(__name__)
+
+WEBHOOK_PATH = "/telegram"
+"""Fixed, non-secret path for Telegram updates."""
+
+SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
+
+
+def webhook_secret(bot_token: str) -> str:
+    """Telegram ``secret_token`` derived from the bot token.
+
+    Derived rather than configured so deploys need no extra env var; it
+    reveals nothing about the token (one-way) and changes when the token is
+    rotated. 64 hex chars fits Telegram's 1-256 ``[A-Za-z0-9_-]`` limit.
+    """
+    return hmac.new(bot_token.encode(), b"telegram-webhook-secret", hashlib.sha256).hexdigest()
+
 
 ResolveFn = Callable[[str], Awaitable[Optional[str]]]
 """async (item_id) -> destination URL or None; also records the open."""
@@ -40,11 +57,17 @@ class RecentIds:
 
 class _UpdateHandler(tornado.web.RequestHandler):
     # Named ptb_app: tornado's RequestHandler already owns ``application``.
-    def initialize(self, ptb_app: Application, recent: RecentIds) -> None:
+    def initialize(self, ptb_app: Application, recent: RecentIds, secret: str) -> None:
         self.ptb_app = ptb_app
         self.recent = recent
+        self.secret = secret
 
     async def post(self) -> None:
+        # Checked before the body is parsed: only Telegram knows the secret.
+        given = self.request.headers.get(SECRET_HEADER, "")
+        if not hmac.compare_digest(given.encode(), self.secret.encode()):
+            self.set_status(403)
+            return
         try:
             data = json.loads(self.request.body)
         except json.JSONDecodeError:
@@ -88,10 +111,13 @@ class _HealthHandler(tornado.web.RequestHandler):
         self.write("ok")
 
 
-def make_app(application: Application, url_path: str, resolve: ResolveFn) -> tornado.web.Application:
-    """Build the tornado app. ``url_path`` is the secret webhook path."""
+def make_app(application: Application, secret: str, resolve: ResolveFn) -> tornado.web.Application:
+    """Build the tornado app. Telegram updates must carry ``secret`` in the
+    ``X-Telegram-Bot-Api-Secret-Token`` header."""
+    if not secret:
+        raise ValueError("webhook secret must be non-empty")
     return tornado.web.Application([
-        (rf"/{re.escape(url_path)}", _UpdateHandler, {"ptb_app": application, "recent": RecentIds()}),
+        (WEBHOOK_PATH, _UpdateHandler, {"ptb_app": application, "recent": RecentIds(), "secret": secret}),
         (r"/r/([^/]+)", _RedirectHandler, {"resolve": resolve}),
         (r"/health", _HealthHandler),
     ])

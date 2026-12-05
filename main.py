@@ -441,6 +441,7 @@ def init_components(settings, num_tweets=None, hours=None):
     telegram = TelegramCurator(
         bot_token=settings.telegram_bot_token,
         chat_id=settings.telegram_chat_id,
+        owner_id=settings.telegram_owner_id,
         feedback_callback=on_feedback,
         favorite_author_callback=on_favorite_author,
         mute_author_callback=on_mute_author,
