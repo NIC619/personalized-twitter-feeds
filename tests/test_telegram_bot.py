@@ -1662,6 +1662,195 @@ class TestParentTweetVote:
         assert kwargs["reply_markup"].inline_keyboard[-1][0].callback_data == "qt:3"
 
 
+class TestDigestDelivery:
+    @pytest.mark.asyncio
+    async def test_on_sent_fires_per_item_before_next_send(self, vote_bot, sample_tweet):
+        from unittest.mock import AsyncMock
+        order = []
+        vote_bot.application.bot.send_message = AsyncMock(
+            side_effect=lambda **kw: order.append("send") or SimpleNamespace(message_id=len(order))
+        )
+
+        async def on_sent(item, mid):
+            order.append(("sent", item["item_id"]))
+        a = dict(sample_tweet, item_id="a", content_type="blog_post", title="A", url="https://e.com/a")
+        b = dict(sample_tweet, item_id="b", content_type="blog_post", title="B", url="https://e.com/b")
+        await vote_bot.send_daily_digest([[a], [b]], delay_seconds=0, on_sent=on_sent)
+        # intro, a, mark a, b, mark b
+        assert order == ["send", "send", ("sent", "a"), "send", ("sent", "b")]
+
+    @pytest.mark.asyncio
+    async def test_header_failure_does_not_abort(self, vote_bot, sample_tweet):
+        from unittest.mock import AsyncMock
+        calls = {"n": 0}
+
+        async def send(**kw):
+            calls["n"] += 1
+            if "Daily Tweet Digest" in kw["text"] or "Thread" in kw["text"] or "Conversation" in kw["text"]:
+                raise RuntimeError("header rejected")
+            return SimpleNamespace(message_id=calls["n"])
+        vote_bot.application.bot.send_message = AsyncMock(side_effect=send)
+        seen = []
+
+        async def on_sent(item, mid):
+            seen.append(item["item_id"])
+        a = dict(sample_tweet, item_id="a", content_type="blog_post", title="A", url="https://e.com/a")
+        b = dict(sample_tweet, item_id="b", content_type="blog_post", title="B", url="https://e.com/b")
+        results = await vote_bot.send_daily_digest([[a, b]], delay_seconds=0, on_sent=on_sent)
+        assert seen == ["a", "b"] and all(m for _, m in results)
+
+    @pytest.mark.asyncio
+    async def test_on_sent_error_does_not_abort(self, vote_bot, sample_tweet):
+        async def on_sent(item, mid):
+            raise RuntimeError("db down")
+        a = dict(sample_tweet, item_id="a", content_type="blog_post", title="A", url="https://e.com/a")
+        b = dict(sample_tweet, item_id="b", content_type="blog_post", title="B", url="https://e.com/b")
+        results = await vote_bot.send_daily_digest([[a], [b]], delay_seconds=0, on_sent=on_sent)
+        assert [m for _, m in results] == [555, 555]
+
+
+class TestCancelDuringWrite:
+    """A vote whose insert already started is waited for, never cancelled:
+    the worker thread would commit it anyway, untracked."""
+
+    @pytest.mark.asyncio
+    async def test_reaction_retract_waits_for_inflight_write(self, vote_bot):
+        from src.feedback_flow import Vote
+        entered, release = asyncio.Event(), asyncio.Event()
+        order = []
+
+        async def slow_insert(**kw):
+            entered.set()
+            await release.wait()
+            order.append("insert")
+            return 7
+        vote_bot.feedback_callback = AsyncMock(side_effect=slow_insert)
+
+        async def retract(item_id):
+            order.append("retract")
+        vote_bot.retract_vote_callback = AsyncMock(side_effect=retract)
+        vote_bot._grace_wait = AsyncMock()  # undo window ends at once
+
+        await vote_bot._record_vote("42", Vote("up", 1), 100, source="button", grace=True)
+        await asyncio.wait_for(entered.wait(), 1)
+        task = vote_bot._pending_feedback["42"]["task"]
+
+        mr = SimpleNamespace(
+            chat=SimpleNamespace(id=12345), message_id=100,
+            new_reaction=[], old_reaction=[SimpleNamespace(type="emoji", emoji="👍")],
+        )
+        vote_bot._item_for_message = AsyncMock(return_value="42")
+        update = MagicMock(); update.message_reaction = mr
+        handler = asyncio.create_task(vote_bot._handle_reaction(update, MagicMock()))
+        await asyncio.sleep(0.01)
+        assert not task.cancelled() and order == []
+        release.set()
+        await asyncio.wait_for(handler, 1)
+        assert order == ["insert", "retract"]
+        assert not task.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_cancel_in_undo_window_still_cancels(self, vote_bot):
+        from src.feedback_flow import Vote
+        gate = asyncio.Event()
+
+        async def wait(delay):
+            await gate.wait()
+        vote_bot._grace_wait = wait
+        await vote_bot._record_vote("42", Vote("up", 1), 100, source="button", grace=True)
+        task = vote_bot._pending_feedback["42"]["task"]
+        await vote_bot._cancel_vote("42")
+        await asyncio.sleep(0)
+        assert task.cancelled()
+        vote_bot.feedback_callback.assert_not_awaited()
+
+
+class TestKeyboardOrdering:
+    """An older vote's keyboard edit never lands after a newer vote's."""
+
+    @pytest.mark.asyncio
+    async def test_new_vote_keyboard_wins_over_inflight_old_edit(self, vote_bot):
+        from src.feedback_flow import Vote
+        vote_bot._grace_wait = AsyncMock()  # undo window ends at once
+        vote_bot.feedback_callback = AsyncMock(return_value=1)
+        landed, first_edit_entered, release_first = [], asyncio.Event(), asyncio.Event()
+
+        async def edit(chat_id=None, message_id=None, reply_markup=None):
+            labels = [b.text for row in reply_markup.inline_keyboard for b in row]
+            if not first_edit_entered.is_set() and not any("Undo" in t for t in labels):
+                first_edit_entered.set()  # the old vote's post-save edit
+                await release_first.wait()
+            landed.append(labels)
+        vote_bot.application.bot.edit_message_reply_markup = AsyncMock(side_effect=edit)
+
+        await vote_bot._record_vote("42", Vote("up", 1), 100, source="button", grace=True)
+        old_save = vote_bot._pending_feedback["42"]["task"]
+        await asyncio.wait_for(first_edit_entered.wait(), 1)  # old edit in flight
+        assert "42" not in vote_bot._pending_feedback  # past the point Codex hit
+        newer = asyncio.create_task(
+            vote_bot._record_vote("42", Vote("down", 1), 100, source="reaction", grace=False)
+        )
+        await asyncio.sleep(0.01)
+        release_first.set()
+        await asyncio.wait_for(newer, 1)
+        await asyncio.wait_for(old_save, 1)  # the old edit has landed too
+        await asyncio.gather(*vote_bot._tasks, return_exceptions=True)
+        from src.feedback_flow import voted_buttons
+        final = [b.text for row in voted_buttons("42", Vote("down", 1), undo=False).inline_keyboard for b in row]
+        assert landed[-1] == final
+
+    @pytest.mark.asyncio
+    async def test_stale_generation_edit_is_dropped(self, vote_bot):
+        from src.feedback_flow import Vote, voted_buttons
+        vote_bot._vote_generation["42"] = 2
+        await vote_bot._set_keyboard(100, voted_buttons("42", Vote("up", 1), undo=False), item_id="42", generation=1)
+        vote_bot.application.bot.edit_message_reply_markup.assert_not_awaited()
+        assert vote_bot._keyboard_locks == {}
+
+
+class TestAuthorButtonsOrdered:
+    @pytest.mark.asyncio
+    async def test_favorite_edit_waits_for_inflight_vote_edit_and_renders_current_state(self, vote_bot):
+        # Codex: old post-save edit held open, favorite edit completes, old
+        # edit lands last. Now the favorite edit queues behind it and renders
+        # from the state at its turn.
+        from src.feedback_flow import Vote, voted_buttons
+        vote_bot.favorite_author_callback = AsyncMock(return_value="favorited")
+        landed, entered, release = [], asyncio.Event(), asyncio.Event()
+
+        async def bot_edit(chat_id=None, message_id=None, reply_markup=None):
+            entered.set()
+            await release.wait()
+            landed.append(("old", reply_markup))
+        vote_bot.application.bot.edit_message_reply_markup = AsyncMock(side_effect=bot_edit)
+        vote_bot._item_votes["42"] = Vote("up", 1)
+        vote_bot._vote_generation["42"] = 1
+        old = asyncio.create_task(vote_bot._set_keyboard(
+            100, voted_buttons("42", Vote("up", 1), undo=False), item_id="42", generation=1,
+        ))
+        await asyncio.wait_for(entered.wait(), 1)
+
+        update, query = _query("fav:alice:42", message_id=100)
+        query.edit_message_reply_markup = AsyncMock(
+            side_effect=lambda reply_markup=None: landed.append(("fav", reply_markup))
+        )
+        fav = asyncio.create_task(vote_bot._handle_feedback(update, MagicMock()))
+        await asyncio.sleep(0.01)
+        assert landed == []  # queued behind the in-flight edit
+        release.set()
+        await asyncio.gather(old, fav)
+        assert [who for who, _ in landed] == ["old", "fav"]
+        final = [b.text for row in landed[-1][1].inline_keyboard for b in row]
+        assert final == ["👍"]  # voted: the vote keyboard, not a stale unvoted one
+
+    @pytest.mark.asyncio
+    async def test_mute_on_unvoted_item_shows_label(self, vote_bot):
+        vote_bot.mute_author_callback = AsyncMock(return_value="muted")
+        update, query = _query("mute:bob:7", message_id=200)
+        await vote_bot._handle_feedback(update, MagicMock())
+        markup = query.edit_message_reply_markup.call_args.kwargs["reply_markup"]
+        assert any("🔇 @bob" == b.text for row in markup.inline_keyboard for b in row)
+
 # --- owner gate ---
 
 class TestOwnerGate:

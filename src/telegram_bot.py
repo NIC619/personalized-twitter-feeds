@@ -4,7 +4,7 @@ import asyncio
 import html
 import logging
 import re
-from typing import Callable, Optional
+from typing import Awaitable, Callable, Optional
 
 import telegram.error
 from datetime import datetime
@@ -174,6 +174,7 @@ class TelegramCurator(
         self._closed_prompts: dict[int, None] = {}  # recently closed prompt msg ids (insertion-ordered)
         self._feed_list: dict[str, list[dict]] = {}  # chat_id → feeds shown by /feed list
         self._blockword_list: dict[str, list[str]] = {}  # chat_id → keyword list shown
+        self._keyboard_locks: dict[int, list] = {}  # message_id → [Lock, users]: ordered keyboard edits
         self._tasks: set[asyncio.Task] = set()  # background tasks (reason proposals)
         self._vote_generation: dict[str, int] = {}  # item_id → bumps on every (re)vote
         self._quoted_items: dict[str, str] = {}  # item_id → id of the tweet it quotes
@@ -471,6 +472,7 @@ class TelegramCurator(
         self,
         tweet_groups: list[list[dict]],
         delay_seconds: float = 1.0,
+        on_sent: Optional[Callable[[dict, int], Awaitable[None]]] = None,
     ) -> list[tuple[dict, Optional[int]]]:
         """Send grouped tweets with thread headers and rate limiting.
 
@@ -478,21 +480,22 @@ class TelegramCurator(
             tweet_groups: List of tweet groups (each group is a list of 1+
                          tweets sharing a conversation_id).
             delay_seconds: Delay between messages (default 1s)
+            on_sent: Awaited with (item, message_id) right after each item is
+                delivered, so progress is recorded item by item rather than
+                after the whole batch. Its errors are logged, not raised.
 
         Returns:
-            Flat list of (tweet, message_id) tuples for mark_item_sent.
+            Flat list of (tweet, message_id) tuples (message_id None = not sent).
         """
         total_tweets = sum(len(g) for g in tweet_groups)
         if not total_tweets:
             logger.warning("No tweets to send in digest")
             return []
 
-        # Send digest header
-        await self.application.bot.send_message(
-            chat_id=self.chat_id,
-            text=f"📰 <b>Daily Tweet Digest</b>\n\n"
-                 f"Found {total_tweets} relevant tweets for you today.",
-            parse_mode="HTML",
+        # Headers are decoration: a failed one must not abort the batch.
+        await self._send_header(
+            f"📰 <b>Daily Tweet Digest</b>\n\n"
+            f"Found {total_tweets} relevant tweets for you today."
         )
 
         results: list[tuple[dict, Optional[int]]] = []
@@ -501,11 +504,7 @@ class TelegramCurator(
         for group in tweet_groups:
             # Thread / conversation header for multi-tweet groups
             if len(group) > 1:
-                await self.application.bot.send_message(
-                    chat_id=self.chat_id,
-                    text=self._group_header(group),
-                    parse_mode="HTML",
-                )
+                await self._send_header(self._group_header(group))
                 await asyncio.sleep(delay_seconds)
 
             group_ids = {t["item_id"] for t in group}
@@ -516,6 +515,11 @@ class TelegramCurator(
                     hide_parent=parent_item_id(tweet) in group_ids,
                 )
                 results.append((tweet, message_id))
+                if message_id and on_sent:
+                    try:
+                        await on_sent(tweet, message_id)
+                    except Exception as e:
+                        logger.warning(f"Recording delivery of {tweet['item_id']} failed: {e}")
 
                 # Rate limit between tweets
                 if flat_index < total_tweets:
@@ -524,6 +528,14 @@ class TelegramCurator(
         sent_count = sum(1 for _, mid in results if mid)
         logger.info(f"Sent {sent_count} tweets in daily digest")
         return results
+
+    async def _send_header(self, text: str) -> None:
+        try:
+            await self.application.bot.send_message(
+                chat_id=self.chat_id, text=text, parse_mode="HTML",
+            )
+        except Exception as e:
+            logger.error(f"Error sending digest header: {e}")
 
     async def send_digest_footer(self, since: datetime, until: datetime) -> None:
         """Close a run with a one-tap "rest are meh" for everything sent in it."""
