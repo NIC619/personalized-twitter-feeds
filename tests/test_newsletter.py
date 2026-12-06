@@ -3,7 +3,7 @@
 from unittest.mock import MagicMock
 
 from src.blog_fetcher import BlogFetcher
-from src.newsletter import NewsletterProcessor, clean_url
+from src.newsletter import MAX_REMEMBERED_ISSUES, NewsletterProcessor, clean_url, email_key
 
 
 class TestCleanUrl:
@@ -61,10 +61,11 @@ class TestProcess:
         result = p.process("t", "text")
         assert [i["filter_score"] for i in result["items"]] == [30, 80]
         assert [i["item_id"] for i in score.call_args[0][0]] != [known_id]
+        assert result["fresh_ids"] == {result["items"][1]["item_id"]}  # only what this call scored
 
     def test_empty_text_or_no_entries(self):
         p, claude, *_ = _processor([])
-        assert p.process("t", "   ") == {"title": "t", "entries": 0, "items": []}
+        assert p.process("t", "   ") == {"title": "t", "entries": 0, "items": [], "fresh_ids": set()}
         claude.extract_newsletter_entries.assert_not_called()
         assert p.process("t", "some text")["entries"] == 0
 
@@ -99,3 +100,55 @@ class TestProcess:
         p, claude, bf, *_ = _processor([])
         bf.fetch_page.return_value = None
         assert p.from_page("https://nl.io/1")["entries"] == 0
+
+
+ENTRY = {"title": "A", "url": "https://t.co/r/1", "summary": "", "author": None, "section": None}
+
+
+class TestEmailRetries:
+    def test_retry_reuses_extraction_and_resolution(self):
+        resolved = iter([None, "https://real.io/a"])  # redirect fails, then works
+        p, claude, bf, db, score = _processor([ENTRY], resolve=lambda u: next(resolved))
+        mail = {"uid": "7", "message_id": "<m@x>", "subject": "s", "sender": "a@b", "text": "body"}
+        first = p.from_email(mail)
+        claude.extract_newsletter_entries.return_value = []  # LLM would miss it now
+        second = p.from_email(mail)
+        assert claude.extract_newsletter_entries.call_count == 1
+        assert bf.resolve_url.call_count == 1
+        assert [i["item_id"] for i in second["items"]] == [i["item_id"] for i in first["items"]]
+
+    def test_forget_and_other_emails_extract_again(self):
+        p, claude, *_ = _processor([ENTRY])
+        mail = {"uid": "7", "subject": "s", "sender": "a@b", "text": "body"}
+        p.from_email(mail)
+        p.from_email({**mail, "uid": "8"})
+        assert claude.extract_newsletter_entries.call_count == 2
+        p.forget_email(mail)
+        p.from_email(mail)
+        assert claude.extract_newsletter_entries.call_count == 3
+
+    def test_web_issues_are_not_remembered(self):
+        p, claude, *_ = _processor([ENTRY])
+        p.process("t", "text")
+        p.process("t", "text")
+        assert claude.extract_newsletter_entries.call_count == 2
+
+    def test_memory_is_bounded(self):
+        p, *_ = _processor([ENTRY])
+        for n in range(MAX_REMEMBERED_ISSUES + 5):
+            p.from_email({"uid": str(n), "subject": "s", "sender": "", "text": "b"})
+        assert len(p._issue_entries) == MAX_REMEMBERED_ISSUES
+        assert email_key({"uid": "0"}) not in p._issue_entries
+
+    def test_known_rows_read_before_fresh_scores_are_saved(self):
+        known_id = BlogFetcher.build_post(url="https://x.io/a", title="A")["item_id"]
+        p, claude, bf, db, score = _processor(
+            [{**ENTRY, "url": "https://x.io/a"}, {**ENTRY, "title": "B", "url": "https://x.io/b"}],
+            scored_ids={known_id},
+        )
+        db.get_items.side_effect = RuntimeError("db read failed")
+        try:
+            p.process("t", "text")
+        except RuntimeError:
+            pass
+        score.assert_not_called()  # nothing persisted, so the retry still sees B as fresh

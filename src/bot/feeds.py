@@ -39,6 +39,10 @@ from src.webhook_server import redirect_url
 
 logger = logging.getLogger(__name__)
 
+# Longest href the below-threshold list links; longer ones show the title
+# unlinked so one URL cannot push a message past Telegram's size limits.
+MAX_LIST_HREF = 1000
+
 
 class FeedsMixin:
     async def _handle_newsletter(
@@ -87,11 +91,16 @@ class FeedsMixin:
             await update.message.reply_text("No linked items found in that page.")
             return
         items = result.get("items") or []
-        await update.message.reply_text(
-            f"Found {result['entries']} links; {len(items)} worth your time."
-            + ("" if items else " Nothing passed the threshold.")
-        )
+        below = result.get("below") or []
+        unscored = result.get("unscored") or 0
+        reply = f"Found {result['entries']} links; {len(items)} worth your time."
+        if not items and below:
+            reply += " Nothing passed the threshold."
+        if unscored:
+            reply += f" {unscored} couldn't be scored; send /newsletter again to retry them."
+        await update.message.reply_text(reply)
         await self._send_scored_items(items)
+        await self.send_below_threshold(below, result.get("threshold"))
 
     async def _send_item(
         self, item: dict, position: Optional[tuple[int, int]] = None,
@@ -144,11 +153,16 @@ class FeedsMixin:
 
     async def send_issue_digest(
         self, title: str, items: list[dict], total: int, on_sent=None,
+        passing: Optional[int] = None,
     ) -> list[tuple[dict, int]]:
-        """One newsletter issue: a header line, then its items above threshold."""
+        """One newsletter issue: a header line, then its items above threshold.
+
+        ``passing`` is how many of the issue's links passed, when that differs
+        from ``items`` (a retry sends only the ones not yet delivered)."""
         if not self.application:
             return []
-        header = f"📧 <b>{self._escape_html(title)}</b>\n{len(items)} of {total} links worth your time."
+        passing = len(items) if passing is None else passing
+        header = f"📧 <b>{self._escape_html(title)}</b>\n{passing} of {total} links worth your time."
         try:
             await self.application.bot.send_message(
                 chat_id=self.chat_id, text=header, parse_mode="HTML",
@@ -157,6 +171,58 @@ class FeedsMixin:
         except Exception as e:
             logger.error(f"Error sending issue header: {e}")
         return await self._send_scored_items(items, on_sent=on_sent)
+
+    def _format_below_threshold(
+        self, items: list[dict], threshold: int, earlier: int = 0,
+    ) -> list[str]:
+        """The issue's links that did not pass, best first, as one or more
+        messages (each under Telegram's 4096-character limit). ``earlier``
+        counts below-threshold links scored before (not repeated here)."""
+        ranked = sorted(items, key=lambda i: i.get("filter_score") or 0, reverse=True)
+        if ranked:
+            head = f"🔽 <b>Below threshold ({threshold})</b> · {len(ranked)} not sent"
+            if earlier:
+                head += f"\n<i>+{earlier} scored earlier, not repeated</i>"
+        else:
+            head = f"🔽 <i>{earlier} below threshold ({threshold}), scored earlier, not repeated</i>"
+        messages, current = [], head
+        for item in ranked:
+            title = self._escape_html(self._clip(
+                (item.get("article") or {}).get("title") or item.get("title") or item["url"], 120,
+            ))
+            href = self._escape_url(self._link(item))
+            # A huge URL would blow the message budget: show the title unlinked
+            linked = f'<a href="{href}">{title}</a>' if len(href) <= MAX_LIST_HREF else title
+            line = f"\n\n<b>{item.get('filter_score')}</b> · {linked}"
+            source = item.get("author_name") or item.get("author_username")
+            if source:
+                line += f" — {self._escape_html(self._clip(source, 40))}"
+            if item.get("filter_reason"):
+                line += f"\n<i>{self._escape_html(self._clip(item['filter_reason'], 200))}</i>"
+            if len(current) + len(line) > 3800:
+                messages.append(current)
+                current = line.lstrip("\n")
+            else:
+                current += line
+        messages.append(current)
+        return messages
+
+    async def send_below_threshold(
+        self, items: list[dict], threshold: int, earlier: int = 0,
+    ) -> None:
+        """List a newsletter issue's links that scored below the threshold, so
+        nothing it linked disappears silently. Informational: a failed send
+        is logged, not retried."""
+        if not self.application or not (items or earlier):
+            return
+        for text in self._format_below_threshold(items, threshold, earlier):
+            try:
+                await self.application.bot.send_message(
+                    chat_id=self.chat_id, text=text, parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+            except Exception as e:
+                logger.error(f"Error sending below-threshold list: {e}")
 
     async def _handle_inbox(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE

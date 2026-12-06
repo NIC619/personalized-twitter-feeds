@@ -43,6 +43,13 @@ class TestParseEmail:
     def test_missing_headers(self):
         mail = parse_email(b"\r\nbody only")
         assert mail["subject"] == "(no subject)" and mail["sender"] is None
+        assert mail["message_id"] is None
+
+    def test_message_id(self):
+        msg = EmailMessage()
+        msg["Message-ID"] = "<abc@mail.io>"
+        msg.set_content("x")
+        assert parse_email(msg.as_bytes())["message_id"] == "<abc@mail.io>"
 
 
 class _FakeImap:

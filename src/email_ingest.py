@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 
 def parse_email(raw: bytes) -> dict:
-    """Parse a raw RFC 822 message into {subject, sender, sender_name, date, text, html}."""
+    """Parse a raw RFC 822 message into {subject, message_id, sender, sender_name, date, text, html}."""
     msg: EmailMessage = email.message_from_bytes(raw, policy=email.policy.default)
     sender_name, sender = parseaddr(str(msg.get("From", "")))
     date = None
@@ -38,6 +38,7 @@ def parse_email(raw: bytes) -> dict:
     text = html_to_page_text(html_body) if html_body else (plain_body or "").strip()
     return {
         "subject": str(msg.get("Subject", "")).strip() or "(no subject)",
+        "message_id": str(msg.get("Message-ID", "")).strip() or None,
         "sender": sender or None,
         "sender_name": sender_name or None,
         "date": date,
