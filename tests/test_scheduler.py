@@ -583,6 +583,19 @@ class TestInbox:
         curator = self._curator(components, None, None)
         assert await curator.process_inbox() == {"emails": 0, "entries": 0, "sent": 0}
 
+    @staticmethod
+    def _mailbox(uid="1", subject="Issue"):
+        mailbox = MagicMock()
+        mailbox.fetch_unseen.return_value = [{"uid": uid, "subject": subject, "sender": "a@b", "text": "..."}]
+        return mailbox
+
+    @staticmethod
+    def _result(items, fresh, title="Issue", entries=None):
+        return {
+            "title": title, "entries": len(items) if entries is None else entries,
+            "items": items, "fresh_ids": {i["item_id"] for i in fresh},
+        }
+
     @pytest.mark.asyncio
     async def test_each_issue_sent_and_marked_seen(self, components):
         twitter, claude, telegram, db = components
@@ -598,9 +611,9 @@ class TestInbox:
         def from_email(mail):
             if mail["uid"] == "8":
                 raise RuntimeError("extraction failed")
-            return {"title": mail["subject"], "entries": 2, "items": [good, bad]}
+            return self._result([good, bad], [good, bad], title=mail["subject"])
         newsletter.from_email.side_effect = from_email
-        async def issue(title, items, total, on_sent=None):
+        async def issue(title, items, total, on_sent=None, passing=None):
             await on_sent(good, 501)
             return [(good, 501)]
         telegram.send_issue_digest = AsyncMock(side_effect=issue)
@@ -610,65 +623,148 @@ class TestInbox:
 
         assert summary == {"emails": 1, "entries": 2, "sent": 1}
         telegram.send_issue_digest.assert_awaited_once_with(
-            "ETH Daily #7", [good], total=2, on_sent=curator._mark_sent,
+            "ETH Daily #7", [good], total=2, on_sent=curator._mark_sent, passing=1,
         )
+        telegram.send_below_threshold.assert_awaited_once_with([bad], 50, earlier=0)
         mailbox.fetch_unseen.assert_called_once_with(5)
         mailbox.acknowledge.assert_called_once_with("7")  # the failed one stays unseen
+        newsletter.forget_email.assert_called_once()  # only the acknowledged one
+        assert newsletter.forget_email.call_args.args[0]["uid"] == "7"
         db.mark_item_sent.assert_called_once_with("n1", 501)
 
     @pytest.mark.asyncio
     async def test_delivery_failure_leaves_email_unseen_and_retries_only_unsent(self, components):
         twitter, claude, telegram, db = components
-        mailbox = MagicMock()
-        mailbox.fetch_unseen.return_value = [{"uid": "9", "subject": "Issue", "sender": "a@b", "text": "..."}]
+        mailbox = self._mailbox("9")
         a = {"item_id": "a", "filter_score": 90, "author_username": "x"}
         b = {"item_id": "b", "filter_score": 90, "author_username": "x"}
+        low = {"item_id": "low", "filter_score": 20}
         newsletter = MagicMock()
-        newsletter.from_email.return_value = {"title": "Issue", "entries": 2, "items": [a, b]}
+        newsletter.from_email.return_value = self._result([a, b, low], [a, b, low])
         telegram.send_issue_digest = AsyncMock(return_value=[(a, 1)])  # b failed
         curator = self._curator(components, mailbox, newsletter)
 
         summary = await curator.process_inbox()
         assert summary["sent"] == 1
         mailbox.acknowledge.assert_not_called()
+        telegram.send_below_threshold.assert_awaited_once_with([low], 50, earlier=0)
 
-        # Next run: a is known as sent, only b goes out, then the email is acknowledged
+        # Next run: a is known as sent, only b goes out; the header still
+        # counts both passing links; low was listed already, so only counted
         a_sent = {**a, "sent_to_telegram": "2026-10-31T00:00:00+00:00"}
-        newsletter.from_email.return_value = {"title": "Issue", "entries": 2, "items": [a_sent, b]}
+        newsletter.from_email.return_value = self._result([a_sent, b, low], [])
         telegram.send_issue_digest = AsyncMock(return_value=[(b, 2)])
+        telegram.send_below_threshold.reset_mock()
         await curator.process_inbox()
         telegram.send_issue_digest.assert_awaited_once_with(
-            "Issue", [b], total=2, on_sent=curator._mark_sent,
+            "Issue", [b], total=3, on_sent=curator._mark_sent, passing=2,
         )
+        telegram.send_below_threshold.assert_awaited_once_with([], 50, earlier=1)
         mailbox.acknowledge.assert_called_once_with("9")
+
+    @pytest.mark.asyncio
+    async def test_unscored_retry_lists_each_link_once_even_if_extraction_differs(self, components):
+        twitter, claude, telegram, db = components
+        mailbox = self._mailbox("4")
+        low = {"item_id": "low", "filter_score": 20}
+        later = {"item_id": "later", "filter_score": None}
+        newsletter = MagicMock()
+        newsletter.from_email.return_value = self._result([low, later], [low, later])
+        curator = self._curator(components, mailbox, newsletter)
+
+        await curator.process_inbox()
+        telegram.send_below_threshold.assert_awaited_once_with([low], 50, earlier=0)
+        mailbox.acknowledge.assert_not_called()
+
+        # Retry: extraction now misses `low`; `later` scores below threshold
+        later_scored = {**later, "filter_score": 30}
+        newsletter.from_email.return_value = self._result([later_scored], [later_scored], entries=2)
+        telegram.send_below_threshold.reset_mock()
+        telegram.send_issue_digest.reset_mock()
+        await curator.process_inbox()
+        telegram.send_issue_digest.assert_awaited_once_with(
+            "Issue", [], total=2, on_sent=curator._mark_sent, passing=0,
+        )
+        telegram.send_below_threshold.assert_awaited_once_with([later_scored], 50, earlier=0)
+        mailbox.acknowledge.assert_called_once_with("4")
+
+    @pytest.mark.asyncio
+    async def test_failed_acknowledgement_does_not_repeat_the_list(self, components):
+        twitter, claude, telegram, db = components
+        mailbox = self._mailbox("6")
+        mailbox.acknowledge.side_effect = [OSError("imap down"), None]
+        low = {"item_id": "low", "filter_score": 20}
+        newsletter = MagicMock()
+        newsletter.from_email.return_value = self._result([low], [low])
+        curator = self._curator(components, mailbox, newsletter)
+
+        with pytest.raises(OSError):
+            await curator.process_inbox()
+        telegram.send_below_threshold.assert_awaited_once()
+        newsletter.forget_email.assert_not_called()  # its links stay remembered for the retry
+
+        # Next run: everything is already scored, nothing new to send
+        newsletter.from_email.return_value = self._result([low], [])
+        telegram.send_below_threshold.reset_mock()
+        telegram.send_issue_digest.reset_mock()
+        await curator.process_inbox()
+        telegram.send_issue_digest.assert_not_awaited()
+        telegram.send_below_threshold.assert_not_awaited()
+        assert mailbox.acknowledge.call_count == 2
 
     @pytest.mark.asyncio
     async def test_unscored_items_keep_email_unseen(self, components):
         twitter, claude, telegram, db = components
-        mailbox = MagicMock()
-        mailbox.fetch_unseen.return_value = [{"uid": "4", "subject": "Issue", "sender": "a@b", "text": "..."}]
+        mailbox = self._mailbox("4")
+        a = {"item_id": "a", "filter_score": 90, "author_username": "x"}
+        b = {"item_id": "b", "filter_score": None, "author_username": "x"}
         newsletter = MagicMock()
-        newsletter.from_email.return_value = {"title": "Issue", "entries": 2, "items": [
-            {"item_id": "a", "filter_score": 90, "author_username": "x"},
-            {"item_id": "b", "filter_score": None, "author_username": "x"},
-        ]}
-        telegram.send_issue_digest = AsyncMock(return_value=[({"item_id": "a"}, 1)])
+        newsletter.from_email.return_value = self._result([a, b], [a, b])
+        telegram.send_issue_digest = AsyncMock(return_value=[(a, 1)])
         curator = self._curator(components, mailbox, newsletter)
         await curator.process_inbox()
         telegram.send_issue_digest.assert_awaited_once()  # scored items still go out
         mailbox.acknowledge.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_nothing_above_threshold_still_acknowledges(self, components):
+    async def test_nothing_above_threshold_still_gets_header_and_list(self, components):
         twitter, claude, telegram, db = components
-        mailbox = MagicMock()
-        mailbox.fetch_unseen.return_value = [{"uid": "3", "subject": "Issue", "sender": "a@b", "text": "..."}]
+        mailbox = self._mailbox("3")
+        low = {"item_id": "a", "filter_score": 10}
         newsletter = MagicMock()
-        newsletter.from_email.return_value = {"title": "Issue", "entries": 1, "items": [{"item_id": "a", "filter_score": 10}]}
+        newsletter.from_email.return_value = self._result([low], [low])
+        telegram.send_issue_digest = AsyncMock(return_value=[])
+        curator = self._curator(components, mailbox, newsletter)
+        await curator.process_inbox()
+        telegram.send_issue_digest.assert_awaited_once_with(
+            "Issue", [], total=1, on_sent=curator._mark_sent, passing=0,
+        )
+        telegram.send_below_threshold.assert_awaited_once_with([low], 50, earlier=0)
+        mailbox.acknowledge.assert_called_once_with("3")
+
+    @pytest.mark.asyncio
+    async def test_links_scored_elsewhere_are_counted_not_listed(self, components):
+        twitter, claude, telegram, db = components
+        mailbox = self._mailbox("5")
+        old = {"item_id": "old", "filter_score": 15}  # scored before, e.g. via a feed
+        new = {"item_id": "new", "filter_score": 25}
+        newsletter = MagicMock()
+        newsletter.from_email.return_value = self._result([old, new], [new])
+        telegram.send_issue_digest = AsyncMock(return_value=[])
+        curator = self._curator(components, mailbox, newsletter)
+        await curator.process_inbox()
+        telegram.send_below_threshold.assert_awaited_once_with([new], 50, earlier=1)
+
+    @pytest.mark.asyncio
+    async def test_issue_with_no_scored_links_sends_nothing(self, components):
+        twitter, claude, telegram, db = components
+        mailbox = self._mailbox("2")
+        newsletter = MagicMock()
+        newsletter.from_email.return_value = self._result([], [])
         curator = self._curator(components, mailbox, newsletter)
         await curator.process_inbox()
         telegram.send_issue_digest.assert_not_awaited()
-        mailbox.acknowledge.assert_called_once_with("3")
+        mailbox.acknowledge.assert_called_once_with("2")
 
     @pytest.mark.asyncio
     async def test_overlapping_runs_are_serialised(self, components):

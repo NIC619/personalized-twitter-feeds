@@ -405,11 +405,14 @@ def init_components(settings, num_tweets=None, hours=None):
 
     async def on_newsletter(url: str) -> dict:
         result = await asyncio.to_thread(newsletter.from_page, url)
-        good = [
-            i for i in result["items"]
-            if (i.get("filter_score") or 0) >= settings.filter_threshold
-        ]
-        return {"entries": result["entries"], "items": good}
+        scored = [i for i in result["items"] if i.get("filter_score") is not None]
+        good = [i for i in scored if i["filter_score"] >= settings.filter_threshold]
+        below = [i for i in scored if i["filter_score"] < settings.filter_threshold]
+        return {
+            "entries": result["entries"], "items": good,
+            "below": below, "threshold": settings.filter_threshold,
+            "unscored": len(result["items"]) - len(scored),
+        }
 
     # Newsletters by email (IMAP), processed after the digest and on /inbox
     mailbox = None

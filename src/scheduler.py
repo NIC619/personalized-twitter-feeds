@@ -471,13 +471,29 @@ class DailyCurator:
                     if i.get("filter_score") is not None
                     and i["filter_score"] >= self.default_threshold
                 ]
+                below = [
+                    i for i in result["items"]
+                    if i.get("filter_score") is not None
+                    and i["filter_score"] < self.default_threshold
+                ]
                 pending = [i for i in good if not i.get("sent_to_telegram")]
-                if pending:
+                # Each below-threshold link is listed on the run that first
+                # scores it: retries (re-extraction, failed acknowledgement)
+                # never repeat it, and links scored on an earlier attempt are
+                # not lost if extraction differs. Links scored before for
+                # another reason are only counted.
+                fresh_ids = result.get("fresh_ids") or set()
+                new_below = [i for i in below if i["item_id"] in fresh_ids]
+                if pending or new_below:
                     sent_pairs = await self.telegram.send_issue_digest(
                         result["title"], pending, total=result["entries"],
-                        on_sent=self._mark_sent,
+                        on_sent=self._mark_sent, passing=len(good),
                     )
                     summary["sent"] += len(sent_pairs)
+                    await self.telegram.send_below_threshold(
+                        new_below, self.default_threshold,
+                        earlier=len(below) - len(new_below),
+                    )
                     if len(sent_pairs) < len(pending):
                         logger.warning(
                             f"'{result['title']}': {len(pending) - len(sent_pairs)} items not "
@@ -492,6 +508,7 @@ class DailyCurator:
                     )
                     continue
                 await asyncio.to_thread(self.mailbox.acknowledge, mail["uid"])
+                self.newsletter.forget_email(mail)
         if summary["emails"]:
             logger.info(f"Inbox: {summary}")
         return summary

@@ -2330,3 +2330,95 @@ class TestOwnerUserInGroup:
         bot = TelegramCurator(bot_token="fake:token", chat_id="-100", owner_id="7")
         with pytest.raises(ApplicationHandlerStop):
             asyncio.run(bot._gate_owner(self._update(-100, 5), None))
+
+
+class TestBelowThreshold:
+    def _item(self, item_id, score, title="T", reason=None, **kw):
+        return {
+            "item_id": item_id, "filter_score": score, "title": title,
+            "url": f"https://e.com/{item_id}", "author_username": "e.com",
+            "author_name": "Ann", "filter_reason": reason, **kw,
+        }
+
+    def test_sorted_best_first_with_score_link_source_reason(self, bot):
+        msgs = bot._format_below_threshold([
+            self._item("low", 20, "Low"),
+            self._item("mid", 42, "Routers <benchmark>", reason="Promotes a product & more"),
+        ], 50)
+        assert len(msgs) == 1
+        text = msgs[0]
+        assert "Below threshold (50)" in text and "2 not sent" in text
+        assert text.index("42") < text.index("20")
+        assert '<a href="https://e.com/mid">Routers &lt;benchmark&gt;</a> — Ann' in text
+        assert "<i>Promotes a product &amp; more</i>" in text
+
+    def test_article_title_preferred(self, bot):
+        item = self._item("a", 30, "raw", article={"title": "Article title"})
+        assert "Article title" in bot._format_below_threshold([item], 50)[0]
+
+    def test_long_lists_split_under_telegram_limit(self, bot):
+        items = [self._item(f"i{n}", 30, "x" * 120, reason="y" * 200) for n in range(40)]
+        msgs = bot._format_below_threshold(items, 50)
+        assert len(msgs) > 1
+        assert all(len(m) <= 4096 for m in msgs)
+        assert sum(m.count("<a href=") for m in msgs) == 40
+
+    @pytest.mark.asyncio
+    async def test_send_skips_empty_and_survives_errors(self, vote_bot):
+        vote_bot.application.bot.send_message = AsyncMock(side_effect=RuntimeError("boom"))
+        await vote_bot.send_below_threshold([], 50)
+        vote_bot.application.bot.send_message.assert_not_awaited()
+        await vote_bot.send_below_threshold([self._item("a", 10)], 50)  # logged, not raised
+        vote_bot.application.bot.send_message.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_newsletter_command_lists_below_after_items(self, vote_bot):
+        good = self._item("g", 80, "Good", content_type="blog_post")
+        low = self._item("l", 30, "Low one")
+        vote_bot.newsletter_callback = AsyncMock(return_value={
+            "entries": 2, "items": [good], "below": [low], "threshold": 50,
+        })
+        vote_bot._send_scored_items = AsyncMock(return_value=[])
+        vote_bot.send_below_threshold = AsyncMock()
+        update = MagicMock(); update.message.reply_text = AsyncMock()
+        await vote_bot._process_newsletter(update, "https://news.example/issue")
+        vote_bot._send_scored_items.assert_awaited_once_with([good])
+        vote_bot.send_below_threshold.assert_awaited_once_with([low], 50)
+
+    def test_earlier_count_in_header(self, bot):
+        text = bot._format_below_threshold([self._item("a", 30)], 50, earlier=3)[0]
+        assert "+3 scored earlier, not repeated" in text
+
+    def test_oversized_url_shown_unlinked(self, bot):
+        item = self._item("big", 30, "Big one", url="https://e.com/?" + "q=1&" * 5000)
+        msgs = bot._format_below_threshold([item], 50)
+        assert len(msgs) == 1 and len(msgs[0]) < 1000
+        assert "Big one" in msgs[0] and "<a href" not in msgs[0]
+
+    @pytest.mark.asyncio
+    async def test_issue_header_counts_passing_not_pending(self, vote_bot):
+        vote_bot._send_scored_items = AsyncMock(return_value=[])
+        await vote_bot.send_issue_digest("Issue", [], total=2, passing=1)
+        text = vote_bot.application.bot.send_message.await_args.kwargs["text"]
+        assert "1 of 2 links worth your time" in text
+
+    @pytest.mark.asyncio
+    async def test_newsletter_command_reports_unscored(self, vote_bot):
+        vote_bot.newsletter_callback = AsyncMock(return_value={
+            "entries": 3, "items": [], "below": [], "threshold": 50, "unscored": 3,
+        })
+        vote_bot._send_scored_items = AsyncMock(return_value=[])
+        update = MagicMock(); update.message.reply_text = AsyncMock()
+        await vote_bot._process_newsletter(update, "https://news.example/issue")
+        reply = update.message.reply_text.await_args_list[-1].args[0]
+        assert "3 couldn't be scored" in reply
+        assert "Nothing passed" not in reply
+
+    def test_count_only_when_no_new_rejects(self, bot):
+        msgs = bot._format_below_threshold([], 50, earlier=2)
+        assert msgs == ["🔽 <i>2 below threshold (50), scored earlier, not repeated</i>"]
+
+    @pytest.mark.asyncio
+    async def test_send_count_only(self, vote_bot):
+        await vote_bot.send_below_threshold([], 50, earlier=2)
+        vote_bot.application.bot.send_message.assert_awaited_once()
