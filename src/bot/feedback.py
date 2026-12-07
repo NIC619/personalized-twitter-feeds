@@ -30,6 +30,7 @@ from src.content import (
 )
 from src.feedback_flow import (
     Vote,
+    is_closed_reason_message,
     parse_reason_callback,
     parse_reason_prompt,
     parse_vote_callback,
@@ -38,6 +39,7 @@ from src.feedback_flow import (
     reason_edit_text,
     reason_prompt_buttons,
     reason_prompt_text,
+    reason_skipped_text,
     vote_buttons,
     vote_from_reaction_set,
     vote_from_reactions,
@@ -76,6 +78,10 @@ class Recovery(NamedTuple):
 
 
 _VOTE_CHANGED = "⌛ This vote changed; reason not saved."
+_UNKNOWN_VOTE = (
+    "⌛ I can't tell which vote that was for, so nothing was saved. To set the reason, "
+    "send the item's link followed by your reason (start with :dislike for a 👎)."
+)
 _LINK_ATTEMPTS = 3
 _RETRY_TEXT = "⚠️ Couldn't check that prompt right now. Try again in a moment."
 
@@ -177,7 +183,7 @@ class FeedbackMixin:
                 vote = meta.vote if meta else self._item_votes.get(item_id)
                 try:
                     await query.edit_message_text(
-                        f"{vote_label(vote) if vote else '✔'} (no reason)", parse_mode="HTML",
+                        reason_skipped_text(vote), parse_mode="HTML",
                     )
                 except Exception:
                     pass
@@ -460,6 +466,11 @@ class FeedbackMixin:
             self._vote_signals[item_id] = (generation, signal_id, write_failed)
             await self._link_prompt(item_id)
             staged = self._staged_prompts.pop(item_id, None)
+            if staged is not None and signal_id is not None and self.link_prompt_callback:
+                # Confirmed during the undo window, so no longer tracked as
+                # open: link it too, or its reason can't be edited later.
+                self._linked_prompts.add(staged)
+                self._background(self._write_link(item_id, signal_id, staged))
             if staged is not None and notes and write_failed:
                 await self._edit_prompt(
                     staged, "⚠️ This vote didn't save, so neither did its reason. Please vote again.",
@@ -856,6 +867,49 @@ class FeedbackMixin:
                 if status in ("saved", "pending") else "⌛ This vote changed or was removed; reason not saved.",
             )
         return status
+
+    async def _edit_closed_reason(self, message_id: int, text: Optional[str], reason: str) -> Optional[str]:
+        """A reply to a reason prompt that is already closed: replace the
+        reason on the vote it was for.
+
+        Returns the answer for the user, or None if the message is not a
+        reason prompt. Only the undo window's pending save or the DB link
+        identify the vote; without either nothing is written.
+        """
+        for item_id, staged in self._staged_prompts.items():
+            pending = self._pending_feedback.get(item_id)
+            if staged == message_id and pending is not None and not pending.get("writing"):
+                self._pending_reasons[item_id] = reason
+                vote = self._item_votes.get(item_id) or Vote("up", 1)
+                await self._edit_prompt(message_id, reason_done_text(vote, self._escape_html(reason)))
+                return "✅ Reason updated; it's saved with your vote once the undo window closes."
+
+        linked = None
+        if self.prompt_vote_callback:
+            try:
+                linked = await self.prompt_vote_callback(message_id)
+            except Exception as e:
+                logger.warning(f"Prompt link lookup failed for {message_id}: {e}")
+                # It may be a reason prompt: don't let it become a note
+                return "⚠️ Couldn't check that message right now. Reply again in a moment."
+        if not linked:
+            return _UNKNOWN_VOTE if is_closed_reason_message(text) else None
+
+        item_id = linked["item_id"]
+        if item_id in self._pending_feedback or not linked.get("is_latest", True):
+            return _VOTE_CHANGED
+        try:
+            ok = await self.reason_confirm_callback(
+                item_id, reason, signal_id=linked["id"], require_latest=True,
+            ) if self.reason_confirm_callback else False
+        except Exception as e:
+            logger.error(f"Error updating reason for {item_id}: {e}")
+            return "⚠️ Couldn't save the reason. Reply again to retry."
+        if not ok:
+            return _VOTE_CHANGED
+        vote = Vote(linked.get("value") or "up", linked.get("strength") or 1)
+        await self._edit_prompt(message_id, reason_done_text(vote, self._escape_html(reason)))
+        return "✅ Reason updated."
 
     @staticmethod
     async def _await_vote_write(task: asyncio.Task) -> None:

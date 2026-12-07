@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS public.items (
     filter_reason TEXT,
     exploration BOOLEAN NOT NULL DEFAULT FALSE,
     sent_to_telegram TIMESTAMPTZ,
-    telegram_message_id BIGINT
+    telegram_message_id BIGINT,
+    telegram_chat_id BIGINT                       -- message ids are only unique within a chat
 );
 CREATE INDEX IF NOT EXISTS idx_items_created_at ON public.items(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_items_sent ON public.items(sent_to_telegram);

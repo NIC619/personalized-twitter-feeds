@@ -1780,13 +1780,108 @@ class TestEditReasonAcrossRestart:
         vote_bot.reason_confirm_callback.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_reply_to_completed_prompt_is_a_note(self, vote_bot):
-        vote_bot._message_items[555] = "42"
-        replied = SimpleNamespace(message_id=555, text="👍 ✅ timing", reply_markup=None)
-        update, _ = self._reply(replied, text="later thought")
+    @pytest.mark.parametrize("text", [
+        "👍 ✅ timing", "👎 (no reason)", "✔ (no reason)",
+        "✏️ Reply to this message with your reason.", "⌛ This vote changed; reason not saved.",
+    ])
+    async def test_reply_to_unlinked_closed_prompt_saves_nothing(self, vote_bot, text):
+        # Even when the message id also names an item
+        vote_bot.lookup_message_callback.return_value = {"item_id": "old", "author_username": "x"}
+        update, msg = self._reply(SimpleNamespace(message_id=555, text=text, reply_markup=None))
         assert await vote_bot._handle_text_signals(update)
         vote_bot.reason_confirm_callback.assert_not_awaited()
-        vote_bot.note_callback.assert_awaited_once()
+        vote_bot.note_callback.assert_not_awaited()
+        assert "nothing was saved" in msg.reply_text.await_args.args[0]
+
+
+class TestEditSavedReason:
+    """A reply to a confirmed reason rewrites it on the vote it was for."""
+
+    LINK = {"id": 7, "item_id": "42", "value": "up", "strength": 2, "is_latest": True}
+
+    @pytest.fixture
+    def bot(self, vote_bot):
+        vote_bot.link_prompt_callback = AsyncMock()
+        vote_bot.prompt_vote_callback = AsyncMock(return_value=dict(self.LINK))
+        return vote_bot
+
+    async def _reply(self, bot, text="🔥 ✅ timing"):
+        update, msg = TestEditReasonAcrossRestart._reply(
+            SimpleNamespace(message_id=555, text=text, reply_markup=None), text="a <better> reason",
+        )
+        assert await bot._handle_text_signals(update)
+        bot.note_callback.assert_not_awaited()
+        return msg.reply_text.await_args.args[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", ["🔥 ✅ timing", "🔥 (no reason)"])
+    async def test_linked_reason_is_replaced(self, bot, text):
+        assert await self._reply(bot, text) == "✅ Reason updated."
+        bot.reason_confirm_callback.assert_awaited_once_with(
+            "42", "a <better> reason", signal_id=7, require_latest=True,
+        )
+        edit = bot.application.bot.edit_message_text.call_args.kwargs
+        assert edit["message_id"] == 555
+        assert edit["text"] == "🔥 ✅ <i>a &lt;better&gt; reason</i>"
+
+    @pytest.mark.asyncio
+    async def test_superseded_vote_is_left_alone(self, bot):
+        bot.prompt_vote_callback.return_value["is_latest"] = False
+        assert "vote changed" in await self._reply(bot)
+        bot.reason_confirm_callback.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_vote_superseded_at_write_time(self, bot):
+        bot.reason_confirm_callback.return_value = False
+        assert "vote changed" in await self._reply(bot)
+        bot.application.bot.edit_message_text.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_newer_pending_vote_is_left_alone(self, bot):
+        bot._pending_feedback["42"] = {"task": MagicMock(), "message_id": 100}
+        assert "vote changed" in await self._reply(bot)
+        bot.reason_confirm_callback.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_lookup_and_write_errors_ask_to_retry(self, bot):
+        bot.reason_confirm_callback.side_effect = RuntimeError("db down")
+        assert "retry" in await self._reply(bot)
+        bot.prompt_vote_callback.side_effect = RuntimeError("db down")
+        assert "Reply again" in await self._reply(bot)
+
+    @pytest.mark.asyncio
+    async def test_reply_to_item_after_restart_is_still_a_note(self, bot):
+        bot.prompt_vote_callback.return_value = None
+        bot.lookup_message_callback.return_value = {"item_id": "42", "author_username": "alice"}
+        update, msg = TestEditReasonAcrossRestart._reply(
+            SimpleNamespace(message_id=100, text="alice\n\nsome tweet", reply_markup=None),
+        )
+        assert await bot._handle_text_signals(update)
+        bot.note_callback.assert_awaited_once_with("42", "my own words", 100)
+
+    @pytest.mark.asyncio
+    async def test_reason_confirmed_in_undo_window_can_be_edited_then_and_later(self, bot):
+        import asyncio
+        from src.feedback_flow import Vote
+        release = asyncio.Event()
+
+        async def grace(delay):
+            await release.wait()
+        bot._grace_wait = grace
+        bot.feedback_callback = AsyncMock(return_value=9)
+        await bot._record_vote("42", Vote("up", 2), 100, source="button", grace=True)
+        task = bot._pending_feedback["42"]["task"]
+        await _settle(bot)  # prompt 555
+        assert await bot._confirm_reason("42", "timing") == "pending"
+
+        assert "undo window" in await self._reply(bot)
+        bot.prompt_vote_callback.assert_not_awaited()
+
+        release.set()
+        await task
+        await _settle(bot)
+        assert bot.feedback_callback.await_args.kwargs["notes"] == "a <better> reason"
+        bot.link_prompt_callback.assert_awaited_once_with(9, 555)
 
 
 class TestPromptVoteLink:

@@ -92,7 +92,18 @@ class CaptureMixin:
                 await message.reply_text("⌛ That vote changed or was removed; reason not saved.")
             return True
 
-        # 2. Reply to a sent item → note
+        # 2. Reply to a closed reason prompt → edit that vote's reason.
+        # Items this process sent are known, no need to check those.
+        if replied_id is not None and replied_id not in self._message_items:
+            replied_text = getattr(replied, "text", None)
+            answer = await self._edit_closed_reason(
+                replied_id, replied_text if isinstance(replied_text, str) else None, text,
+            )
+            if answer:
+                await message.reply_text(answer)
+                return True
+
+        # 3. Reply to a sent item → note
         if replied_id is not None:
             item_id = await self._item_for_message(replied_id)
             if item_id and self.note_callback:

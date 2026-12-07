@@ -508,6 +508,21 @@ class TestXUsers:
         assert db.client.table.return_value.upsert.call_args[1]["ignore_duplicates"] is True
 
 
+class TestItemMessageChat:
+    def test_mark_sent_records_chat(self, db):
+        db.mark_item_sent("42", 1654, 999)
+        row = db.client.table.return_value.update.call_args[0][0]
+        assert (row["telegram_message_id"], row["telegram_chat_id"]) == (1654, 999)
+
+    def test_lookup_is_scoped_to_chat(self, db):
+        by_id = db.client.table.return_value.select.return_value.eq
+        by_chat = by_id.return_value.eq
+        by_chat.return_value.limit.return_value.execute.return_value = MagicMock(data=[])
+        assert db.get_item_by_message_id(1654, 999) is None
+        by_id.assert_called_once_with("telegram_message_id", 1654)
+        by_chat.assert_called_once_with("telegram_chat_id", 999)
+
+
 class TestReasonPromptLink:
     def test_link_updates_vote_row_with_chat_scope(self, db):
         db.link_reason_prompt(7, -100, 555)

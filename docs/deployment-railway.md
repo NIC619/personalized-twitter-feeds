@@ -80,6 +80,11 @@ that vote is still the item's latest (one conditional `UPDATE`). Run it **before
 a failed link lookup is treated as retryable (never a guess), so without the
 columns every prompt recovered after a restart would answer "try again".
 
+`2026-12-07_item_message_chat.sql` adds `items.telegram_chat_id`, so a reply or
+reaction is never matched to an item sent to another chat under the same message
+id. Run it **before** deploying that version: the bot writes the column when it
+marks an item as sent, and an unmarked item is sent again by `--resend-unsent`.
+
 `2026-12-05_server_key_only.sql` removes all public (anon) access. Run it
 **after** switching `SUPABASE_KEY` to the secret key everywhere (Railway, every
 local `.env` used by scripts or the MCP server) and redeploying; running it
