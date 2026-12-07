@@ -29,8 +29,11 @@ from src.content import (
     is_blog_content, is_http_url, is_tweet_url, is_twitter_profile_url, parent_item_id,
 )
 from src.feedback_flow import (
+    PROMPT_LOST,
+    PROMPT_OUTDATED,
+    VOTE_CHANGED,
+    VOTE_GONE,
     Vote,
-    is_closed_reason_message,
     parse_reason_callback,
     parse_reason_prompt,
     parse_vote_callback,
@@ -77,8 +80,8 @@ class Recovery(NamedTuple):
     item_id: Optional[str] = None
 
 
-_VOTE_CHANGED = "⌛ This vote changed; reason not saved."
-_UNKNOWN_VOTE = (
+_VOTE_UNSAVED = "⚠️ This vote didn't save, so neither did its reason. Please vote again."
+UNKNOWN_VOTE = (
     "⌛ I can't tell which vote that was for, so nothing was saved. To set the reason, "
     "send the item's link followed by your reason (start with :dislike for a 👎)."
 )
@@ -473,7 +476,7 @@ class FeedbackMixin:
                 self._background(self._write_link(item_id, signal_id, staged))
             if staged is not None and notes and write_failed:
                 await self._edit_prompt(
-                    staged, "⚠️ This vote didn't save, so neither did its reason. Please vote again.",
+                    staged, _VOTE_UNSAVED,
                 )
             self._pending_feedback.pop(item_id, None)
             if write_failed:
@@ -706,7 +709,7 @@ class FeedbackMixin:
         elif voted_message_id is not None and self.prompt_vote_callback:
             # A linking-era prompt without its link: the row was deleted (vote
             # retracted/undone) or the link never written. Don't guess.
-            return Recovery("expired", text="⌛ Couldn't recover this reason prompt; reason not saved.",
+            return Recovery("expired", text=PROMPT_LOST,
                             item_id=item_id)
         elif voted_message_id is None and not reply_parent:
             return Recovery("unprovable", item_id=item_id)
@@ -714,12 +717,12 @@ class FeedbackMixin:
             return Recovery("ignore")
         if item_id in self._item_prompts:
             # An older prompt: a newer prompt owns this item now
-            return Recovery("expired", text="⌛ Outdated prompt; use the newer one.", item_id=item_id)
+            return Recovery("expired", text=PROMPT_OUTDATED, item_id=item_id)
         if not allow_revoted:
             # Voted again since this prompt was sent: seen by this process,
             # or (linked) a newer vote row in the DB from before the restart.
             if item_id in self._item_votes or (linked and not linked.get("is_latest", True)):
-                return Recovery("expired", text=_VOTE_CHANGED, item_id=item_id)
+                return Recovery("expired", text=VOTE_CHANGED, item_id=item_id)
         prompt = self._adopt_reason_prompt(
             item_id, message, voted_message_id,
             signal_id=linked.get("id") if linked else None,
@@ -773,10 +776,13 @@ class FeedbackMixin:
             self._closed_prompts.pop(next(iter(self._closed_prompts)))
 
     async def _edit_prompt(self, message_id: int, text: str) -> None:
+        """Edits run one at a time, in call order, so a "didn't save" edit
+        can't be overtaken by an earlier ✅ still on its way."""
         try:
-            await self.application.bot.edit_message_text(
-                chat_id=self.chat_id, message_id=message_id, text=text, parse_mode="HTML",
-            )
+            async with self._prompt_edit_lock:
+                await self.application.bot.edit_message_text(
+                    chat_id=self.chat_id, message_id=message_id, text=text, parse_mode="HTML",
+                )
         except Exception as e:
             logger.debug(f"Reason prompt edit skipped: {e}")
 
@@ -864,25 +870,22 @@ class FeedbackMixin:
             await self._edit_prompt(
                 prompt[0],
                 reason_done_text(meta.vote, self._escape_html(reason))
-                if status in ("saved", "pending") else "⌛ This vote changed or was removed; reason not saved.",
+                if status in ("saved", "pending") else VOTE_GONE,
             )
         return status
 
-    async def _edit_closed_reason(self, message_id: int, text: Optional[str], reason: str) -> Optional[str]:
+    async def _edit_closed_reason(self, message_id: int, reason: str) -> Optional[str]:
         """A reply to a reason prompt that is already closed: replace the
         reason on the vote it was for.
 
-        Returns the answer for the user, or None if the message is not a
-        reason prompt. Only the undo window's pending save or the DB link
+        Returns the answer for the user, or None if the message is not tied
+        to a vote. Only the undo window's pending save or the DB link
         identify the vote; without either nothing is written.
         """
         for item_id, staged in self._staged_prompts.items():
             pending = self._pending_feedback.get(item_id)
             if staged == message_id and pending is not None and not pending.get("writing"):
-                self._pending_reasons[item_id] = reason
-                vote = self._item_votes.get(item_id) or Vote("up", 1)
-                await self._edit_prompt(message_id, reason_done_text(vote, self._escape_html(reason)))
-                return "✅ Reason updated; it's saved with your vote once the undo window closes."
+                return await self._edit_staged_reason(item_id, pending, message_id, reason)
 
         linked = None
         if self.prompt_vote_callback:
@@ -893,11 +896,11 @@ class FeedbackMixin:
                 # It may be a reason prompt: don't let it become a note
                 return "⚠️ Couldn't check that message right now. Reply again in a moment."
         if not linked:
-            return _UNKNOWN_VOTE if is_closed_reason_message(text) else None
+            return None
 
         item_id = linked["item_id"]
         if item_id in self._pending_feedback or not linked.get("is_latest", True):
-            return _VOTE_CHANGED
+            return VOTE_CHANGED
         try:
             ok = await self.reason_confirm_callback(
                 item_id, reason, signal_id=linked["id"], require_latest=True,
@@ -906,10 +909,29 @@ class FeedbackMixin:
             logger.error(f"Error updating reason for {item_id}: {e}")
             return "⚠️ Couldn't save the reason. Reply again to retry."
         if not ok:
-            return _VOTE_CHANGED
+            return VOTE_CHANGED
         vote = Vote(linked.get("value") or "up", linked.get("strength") or 1)
         await self._edit_prompt(message_id, reason_done_text(vote, self._escape_html(reason)))
         return "✅ Reason updated."
+
+    async def _edit_staged_reason(
+        self, item_id: str, pending: dict, message_id: int, reason: str,
+    ) -> str:
+        """Replace a reason that still rides its vote's pending save, and
+        report what became of that save if it ran during the prompt edit."""
+        generation = self._vote_generation.get(item_id)
+        vote = self._item_votes.get(item_id) or Vote("up", 1)
+        self._pending_reasons[item_id] = reason
+        await self._edit_prompt(message_id, reason_done_text(vote, self._escape_html(reason)))
+        if pending.get("writing"):
+            await self._await_vote_write(pending["task"])
+            row = self._vote_signals.get(item_id)
+            if row is None or row[0] != generation:
+                return VOTE_CHANGED
+            return _VOTE_UNSAVED if row[2] else "✅ Reason updated."
+        if self._pending_feedback.get(item_id) is not pending:
+            return VOTE_CHANGED  # undone or re-cast meanwhile
+        return "✅ Reason updated; it's saved with your vote once the undo window closes."
 
     @staticmethod
     async def _await_vote_write(task: asyncio.Task) -> None:

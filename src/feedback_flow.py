@@ -217,13 +217,22 @@ def reason_skipped_text(vote: Optional[Vote]) -> str:
     return f"{vote_label(vote) if vote else '✔'} (no reason)"
 
 
+# What an expired prompt is edited to.
+VOTE_CHANGED = "⌛ This vote changed; reason not saved."
+VOTE_GONE = "⌛ This vote changed or was removed; reason not saved."
+PROMPT_LOST = "⌛ Couldn't recover this reason prompt; reason not saved."
+PROMPT_OUTDATED = "⌛ Outdated prompt; use the newer one."
+_EXPIRED_TEXTS = (VOTE_CHANGED, VOTE_GONE, PROMPT_LOST, PROMPT_OUTDATED)
+
+
 def is_closed_reason_message(text: Optional[str]) -> bool:
     """True for a reason prompt that is no longer open: confirmed, skipped,
     expired, or left in the ✏️ mode used before 2026-12-05, which replaced
-    the whole prompt with the instruction."""
+    the whole prompt with the instruction. A guess from the text alone: rule
+    out an item message first."""
     if not text:
         return False
-    if text == REASON_EDIT_SUFFIX.strip() or text.startswith("⌛ "):
+    if text == REASON_EDIT_SUFFIX.strip() or text in _EXPIRED_TEXTS:
         return True
     label, _, rest = text.partition(" ")
     if label not in (STRONG_LABEL, UP_LABEL, DOWN_LABEL, "✔"):

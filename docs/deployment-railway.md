@@ -84,6 +84,8 @@ columns every prompt recovered after a restart would answer "try again".
 reaction is never matched to an item sent to another chat under the same message
 id. Run it **before** deploying that version: the bot writes the column when it
 marks an item as sent, and an unmarked item is sent again by `--resend-unsent`.
+Run it again after the deploy, to cover items the old version sent in between. It
+stops without changing anything if the chat is ambiguous or message ids collide.
 
 `2026-12-05_server_key_only.sql` removes all public (anon) access. Run it
 **after** switching `SUPABASE_KEY` to the secret key everywhere (Railway, every

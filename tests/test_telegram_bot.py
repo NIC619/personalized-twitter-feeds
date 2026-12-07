@@ -1785,8 +1785,6 @@ class TestEditReasonAcrossRestart:
         "✏️ Reply to this message with your reason.", "⌛ This vote changed; reason not saved.",
     ])
     async def test_reply_to_unlinked_closed_prompt_saves_nothing(self, vote_bot, text):
-        # Even when the message id also names an item
-        vote_bot.lookup_message_callback.return_value = {"item_id": "old", "author_username": "x"}
         update, msg = self._reply(SimpleNamespace(message_id=555, text=text, reply_markup=None))
         assert await vote_bot._handle_text_signals(update)
         vote_bot.reason_confirm_callback.assert_not_awaited()
@@ -1848,6 +1846,73 @@ class TestEditSavedReason:
         assert "retry" in await self._reply(bot)
         bot.prompt_vote_callback.side_effect = RuntimeError("db down")
         assert "Reply again" in await self._reply(bot)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", ["⌛ Protocol Updates\n\nnews", "👍 ✅ Daily\n\nnews"])
+    async def test_item_that_reads_like_a_prompt_still_takes_notes(self, bot, text):
+        bot.prompt_vote_callback.return_value = None
+        bot.lookup_message_callback.return_value = {"item_id": "42", "author_username": "alice"}
+        update, _ = TestEditReasonAcrossRestart._reply(
+            SimpleNamespace(message_id=100, text=text, reply_markup=None),
+        )
+        assert await bot._handle_text_signals(update)
+        bot.note_callback.assert_awaited_once_with("42", "my own words", 100)
+
+    async def _edit_while(self, bot, during_edit, insert):
+        """Confirm in the undo window, then edit; ``during_edit`` runs while
+        the edit's Telegram call is in flight. Returns (answer, prompt texts)."""
+        import asyncio
+        from src.feedback_flow import Vote
+        release = asyncio.Event()
+        shown = []
+
+        async def grace(delay):
+            await release.wait()
+        bot._grace_wait = grace
+        bot.feedback_callback = insert
+        await bot._record_vote("42", Vote("up", 2), 100, source="button", grace=True)
+        await _settle(bot)
+        await bot._confirm_reason("42", "timing")
+
+        async def edit(**kw):
+            if "better" in kw["text"]:
+                await during_edit(release)
+            shown.append(kw["text"])
+        bot.application.bot.edit_message_text = AsyncMock(side_effect=edit)
+        answer = await self._reply(bot)
+        await _settle(bot)
+        return answer, shown
+
+    @staticmethod
+    async def _end_window(release):
+        import asyncio
+        release.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    async def test_insert_fails_while_editing(self, bot):
+        insert = AsyncMock(side_effect=RuntimeError("db down"))
+        answer, shown = await self._edit_while(bot, self._end_window, insert)
+        assert "didn't save" in answer
+        assert "better" in shown[0] and "didn't save" in shown[-1]
+
+    @pytest.mark.asyncio
+    async def test_insert_succeeds_while_editing(self, bot):
+        insert = AsyncMock(return_value=9)
+        answer, shown = await self._edit_while(bot, self._end_window, insert)
+        assert answer == "✅ Reason updated."
+        assert insert.await_args.kwargs["notes"] == "a <better> reason"
+        assert len(shown) == 1
+
+    @pytest.mark.asyncio
+    async def test_undo_while_editing(self, bot):
+        async def undo(release):
+            await bot._cancel_vote("42")
+        insert = AsyncMock(return_value=9)
+        answer, _ = await self._edit_while(bot, undo, insert)
+        assert "vote changed" in answer
+        insert.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_reply_to_item_after_restart_is_still_a_note(self, bot):

@@ -24,8 +24,10 @@ from src.bot.constants import (
 )
 from src.capture import USAGE, classify_lines, classify_message, forward_origin
 from src.content import is_blog_content, is_http_url, is_tweet_url, is_twitter_profile_url
+from src.bot.feedback import UNKNOWN_VOTE
 from src.feedback_flow import (
     Vote,
+    is_closed_reason_message,
     parse_vote_callback,
     prompt_target,
     reason_done_text,
@@ -95,10 +97,7 @@ class CaptureMixin:
         # 2. Reply to a closed reason prompt → edit that vote's reason.
         # Items this process sent are known, no need to check those.
         if replied_id is not None and replied_id not in self._message_items:
-            replied_text = getattr(replied, "text", None)
-            answer = await self._edit_closed_reason(
-                replied_id, replied_text if isinstance(replied_text, str) else None, text,
-            )
+            answer = await self._edit_closed_reason(replied_id, text)
             if answer:
                 await message.reply_text(answer)
                 return True
@@ -113,6 +112,13 @@ class CaptureMixin:
                 except Exception as e:
                     logger.error(f"Error saving note for {item_id}: {e}")
                     await message.reply_text("Error saving note.")
+                return True
+
+            # 4. Neither a linked prompt nor an item, but reads like a closed
+            # reason prompt (sent before links existed).
+            replied_text = getattr(replied, "text", None)
+            if not item_id and isinstance(replied_text, str) and is_closed_reason_message(replied_text):
+                await message.reply_text(UNKNOWN_VOTE)
                 return True
         return False
 
