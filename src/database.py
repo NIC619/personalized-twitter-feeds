@@ -226,20 +226,17 @@ class DatabaseClient:
     def get_item_by_message_id(self, telegram_message_id: int, chat_id: int) -> Optional[dict]:
         """Find the item that was sent as a given message of a given chat.
         Message ids restart in every chat, so the id alone can name an item
-        sent long ago to another one."""
-        try:
-            result = (
-                self.client.table("items")
-                .select("*")
-                .eq("telegram_message_id", telegram_message_id)
-                .eq("telegram_chat_id", chat_id)
-                .limit(1)
-                .execute()
-            )
-            return result.data[0] if result.data else None
-        except Exception as e:
-            logger.error(f"Error looking up item by message id: {e}")
-            return None
+        sent long ago to another one. Errors propagate: a failed lookup is
+        not "no item"."""
+        result = (
+            self.client.table("items")
+            .select("*")
+            .eq("telegram_message_id", telegram_message_id)
+            .eq("telegram_chat_id", chat_id)
+            .limit(1)
+            .execute()
+        )
+        return result.data[0] if result.data else None
 
     def search_items_text(self, query: str, limit: int = 20, domain: Optional[str] = None) -> list[dict]:
         """Case-insensitive substring search over item text/title (fallback search)."""

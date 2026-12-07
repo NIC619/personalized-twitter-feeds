@@ -9,8 +9,7 @@
 -- when it marks an item as sent), and once more after: items sent by the old
 -- version in between have no chat yet. Idempotent.
 
-ALTER TABLE public.items ADD COLUMN IF NOT EXISTS telegram_chat_id BIGINT;
-
+-- One block, so a failed check also undoes the new column.
 DO $$
 DECLARE
     -- First delivery to the current chat: 2026-10-23 06:27:33 UTC (message 3).
@@ -23,6 +22,8 @@ DECLARE
     chat BIGINT := NULL;
     chats INTEGER;
 BEGIN
+    ALTER TABLE public.items ADD COLUMN IF NOT EXISTS telegram_chat_id BIGINT;
+
     IF chat IS NULL THEN
         SELECT count(DISTINCT prompt_chat_id), min(prompt_chat_id) INTO chats, chat
         FROM public.signals WHERE prompt_chat_id IS NOT NULL;

@@ -522,6 +522,11 @@ class TestItemMessageChat:
         by_id.assert_called_once_with("telegram_message_id", 1654)
         by_chat.assert_called_once_with("telegram_chat_id", 999)
 
+    def test_lookup_errors_propagate(self, db):
+        db.client.table.side_effect = RuntimeError("db down")
+        with pytest.raises(RuntimeError):
+            db.get_item_by_message_id(1654, 999)
+
 
 class TestReasonPromptLink:
     def test_link_updates_vote_row_with_chat_scope(self, db):

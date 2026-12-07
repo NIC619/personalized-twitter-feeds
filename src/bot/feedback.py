@@ -33,6 +33,7 @@ from src.feedback_flow import (
     PROMPT_OUTDATED,
     VOTE_CHANGED,
     VOTE_GONE,
+    VOTE_UNSAVED,
     Vote,
     parse_reason_callback,
     parse_reason_prompt,
@@ -80,7 +81,7 @@ class Recovery(NamedTuple):
     item_id: Optional[str] = None
 
 
-_VOTE_UNSAVED = "⚠️ This vote didn't save, so neither did its reason. Please vote again."
+LOOKUP_FAILED = "⚠️ Couldn't check that message right now. Reply again in a moment."
 UNKNOWN_VOTE = (
     "⌛ I can't tell which vote that was for, so nothing was saved. To set the reason, "
     "send the item's link followed by your reason (start with :dislike for a 👎)."
@@ -358,14 +359,11 @@ class FeedbackMixin:
             logger.debug(f"Notify failed: {e}")
 
     async def _item_for_message(self, message_id: int) -> Optional[str]:
+        """Item sent as ``message_id``, or None. Raises if the lookup failed."""
         item_id = self._message_items.get(message_id)
         if item_id or not self.lookup_message_callback:
             return item_id
-        try:
-            item = await self.lookup_message_callback(message_id)
-        except Exception as e:
-            logger.warning(f"Message lookup failed for {message_id}: {e}")
-            return None
+        item = await self.lookup_message_callback(message_id)
         if item:
             self._message_items[message_id] = item["item_id"]
             self._tweet_authors.setdefault(item["item_id"], item.get("author_username"))
@@ -476,7 +474,7 @@ class FeedbackMixin:
                 self._background(self._write_link(item_id, signal_id, staged))
             if staged is not None and notes and write_failed:
                 await self._edit_prompt(
-                    staged, _VOTE_UNSAVED,
+                    staged, VOTE_UNSAVED,
                 )
             self._pending_feedback.pop(item_id, None)
             if write_failed:
@@ -894,7 +892,7 @@ class FeedbackMixin:
             except Exception as e:
                 logger.warning(f"Prompt link lookup failed for {message_id}: {e}")
                 # It may be a reason prompt: don't let it become a note
-                return "⚠️ Couldn't check that message right now. Reply again in a moment."
+                return LOOKUP_FAILED
         if not linked:
             return None
 
@@ -928,7 +926,7 @@ class FeedbackMixin:
             row = self._vote_signals.get(item_id)
             if row is None or row[0] != generation:
                 return VOTE_CHANGED
-            return _VOTE_UNSAVED if row[2] else "✅ Reason updated."
+            return VOTE_UNSAVED if row[2] else "✅ Reason updated."
         if self._pending_feedback.get(item_id) is not pending:
             return VOTE_CHANGED  # undone or re-cast meanwhile
         return "✅ Reason updated; it's saved with your vote once the undo window closes."
@@ -995,7 +993,11 @@ class FeedbackMixin:
         mr = update.message_reaction
         if mr is None or str(mr.chat.id) != str(self.chat_id):
             return
-        item_id = await self._item_for_message(mr.message_id)
+        try:
+            item_id = await self._item_for_message(mr.message_id)
+        except Exception as e:
+            logger.warning(f"Message lookup failed for {mr.message_id}, reaction ignored: {e}")
+            return
         if not item_id:
             return
         vote, retracted = vote_from_reactions(mr.new_reaction, mr.old_reaction)

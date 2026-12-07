@@ -222,7 +222,8 @@ VOTE_CHANGED = "⌛ This vote changed; reason not saved."
 VOTE_GONE = "⌛ This vote changed or was removed; reason not saved."
 PROMPT_LOST = "⌛ Couldn't recover this reason prompt; reason not saved."
 PROMPT_OUTDATED = "⌛ Outdated prompt; use the newer one."
-_EXPIRED_TEXTS = (VOTE_CHANGED, VOTE_GONE, PROMPT_LOST, PROMPT_OUTDATED)
+VOTE_UNSAVED = "⚠️ This vote didn't save, so neither did its reason. Please vote again."
+_EXPIRED_TEXTS = (VOTE_CHANGED, VOTE_GONE, PROMPT_LOST, PROMPT_OUTDATED, VOTE_UNSAVED)
 
 
 def is_closed_reason_message(text: Optional[str]) -> bool:

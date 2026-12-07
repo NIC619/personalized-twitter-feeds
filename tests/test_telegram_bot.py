@@ -1783,9 +1783,12 @@ class TestEditReasonAcrossRestart:
     @pytest.mark.parametrize("text", [
         "👍 ✅ timing", "👎 (no reason)", "✔ (no reason)",
         "✏️ Reply to this message with your reason.", "⌛ This vote changed; reason not saved.",
+        "⚠️ This vote didn't save, so neither did its reason. Please vote again.",
     ])
     async def test_reply_to_unlinked_closed_prompt_saves_nothing(self, vote_bot, text):
-        update, msg = self._reply(SimpleNamespace(message_id=555, text=text, reply_markup=None))
+        update, msg = self._reply(
+            SimpleNamespace(message_id=555, text=text, reply_markup=None), text="see https://example.com/why",
+        )
         assert await vote_bot._handle_text_signals(update)
         vote_bot.reason_confirm_callback.assert_not_awaited()
         vote_bot.note_callback.assert_not_awaited()
@@ -1857,6 +1860,29 @@ class TestEditSavedReason:
         )
         assert await bot._handle_text_signals(update)
         bot.note_callback.assert_awaited_once_with("42", "my own words", 100)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", ["👍 ✅ Daily\n\nnews", "alice\n\nsome tweet"])
+    async def test_failed_item_lookup_asks_to_retry(self, bot, text):
+        bot.prompt_vote_callback.return_value = None
+        bot.lookup_message_callback.side_effect = RuntimeError("db down")
+        bot._route_plain_message = AsyncMock()
+        update, msg = TestEditReasonAcrossRestart._reply(
+            SimpleNamespace(message_id=100, text=text, reply_markup=None), text="cf. https://example.com/x",
+        )
+        await bot._handle_default_message(update, MagicMock())
+        bot._route_plain_message.assert_not_awaited()
+        bot.note_callback.assert_not_awaited()
+        assert "Reply again" in msg.reply_text.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_reaction_ignored_when_lookup_fails(self, bot):
+        bot.lookup_message_callback.side_effect = RuntimeError("db down")
+        update = MagicMock()
+        update.message_reaction.chat.id = 12345
+        update.message_reaction.message_id = 100
+        await bot._handle_reaction(update, MagicMock())  # no raise
+        bot.feedback_callback.assert_not_awaited()
 
     async def _edit_while(self, bot, during_edit, insert):
         """Confirm in the undo window, then edit; ``during_edit`` runs while

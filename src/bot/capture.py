@@ -24,7 +24,7 @@ from src.bot.constants import (
 )
 from src.capture import USAGE, classify_lines, classify_message, forward_origin
 from src.content import is_blog_content, is_http_url, is_tweet_url, is_twitter_profile_url
-from src.bot.feedback import UNKNOWN_VOTE
+from src.bot.feedback import LOOKUP_FAILED, UNKNOWN_VOTE
 from src.feedback_flow import (
     Vote,
     is_closed_reason_message,
@@ -104,7 +104,14 @@ class CaptureMixin:
 
         # 3. Reply to a sent item → note
         if replied_id is not None:
-            item_id = await self._item_for_message(replied_id)
+            try:
+                item_id = await self._item_for_message(replied_id)
+            except Exception as e:
+                # Unknown, not "no item": a note must not be read as an
+                # instruction (a link in it would become a vote).
+                logger.warning(f"Message lookup failed for {replied_id}: {e}")
+                await message.reply_text(LOOKUP_FAILED)
+                return True
             if item_id and self.note_callback:
                 try:
                     await self.note_callback(item_id, text, replied_id)
