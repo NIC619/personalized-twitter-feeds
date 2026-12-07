@@ -999,7 +999,9 @@ class DatabaseClient:
     ) -> dict[str, dict]:
         """Cached X authors by handle, updated within ``max_age_days`` →
         {lowercase username: {id, username, name}}. When a handle moved
-        between accounts, the most recently confirmed row wins."""
+        between accounts, the most recently confirmed row wins. Rows without
+        a name are skipped: their handle was read from a post, not confirmed
+        by X, and a starred author must not follow it to another account."""
         names = list(dict.fromkeys(u.lower().lstrip("@") for u in usernames if u))
         if not names:
             return {}
@@ -1008,6 +1010,7 @@ class DatabaseClient:
             self.client.table("x_users")
             .select("user_id,username,name")
             .in_("username_lc", names)
+            .not_.is_("name", "null")
             .gte("updated_at", cutoff)
             .order("updated_at", desc=True)
             .execute()

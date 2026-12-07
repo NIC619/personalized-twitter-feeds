@@ -1,6 +1,7 @@
 """X API v2 client for fetching timeline using official XDK."""
 
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -23,7 +24,8 @@ TWEET_FIELDS = [
 # Referenced tweets (retweet originals, quotes, reply parents) still come
 # expanded; their authors do not. X bills every user a response carries
 # ($0.01 each since 2026-11-23), so authors are resolved by id through
-# ``user_store`` and looked up on X only when missing or stale.
+# ``user_store``, then from handles the posts themselves carry
+# (``_handles_in``), and looked up on X only when neither has them.
 TWEET_EXPANSIONS = ["referenced_tweets.id"]
 USER_FIELDS = ["username", "name"]
 # Transient X failures worth a retry, and contained per batch / per author.
@@ -31,6 +33,10 @@ TRANSIENT_ERRORS = (
     requests.exceptions.HTTPError,
     requests.exceptions.Timeout,
     requests.exceptions.ConnectionError,
+)
+
+_STATUS_URL = re.compile(
+    r"https?://(?:www\.|mobile\.)?(?:twitter|x)\.com/(\w{1,15})/status/(\d+)", re.I | re.A
 )
 
 
@@ -58,22 +64,73 @@ def _first_ref(refs: list[dict], ref_type: str) -> Optional[dict]:
     return next((r for r in refs if r["type"] == ref_type), None)
 
 
-def _rendered_posts(tweet: dict, ref_tweets_map: dict) -> list[dict]:
-    """The posts ``_normalize_tweet`` takes an author from: the tweet, a
-    retweet's original (the subject), and the subject's first quoted and
-    first replied-to previews when they were expanded. Nothing deeper."""
-    posts = [tweet]
-    subject = tweet
+def _subject(tweet: dict, ref_tweets_map: dict) -> dict:
+    """The post ``_normalize_tweet`` records: a retweet's original when it
+    was expanded, else the tweet itself."""
     rt = _first_ref(_refs(tweet), "retweeted")
-    if rt and rt["id"] in ref_tweets_map:
-        subject = ref_tweets_map[rt["id"]]
-        posts.append(subject)
-    subject_refs = _refs(subject)
-    for ref_type in ("quoted", "replied_to"):
-        ref = _first_ref(subject_refs, ref_type)
-        if ref and ref["id"] in ref_tweets_map:
-            posts.append(ref_tweets_map[ref["id"]])
-    return posts
+    return ref_tweets_map.get(rt["id"], tweet) if rt else tweet
+
+
+def _preview(subject: dict, ref_type: str, ref_tweets_map: dict) -> Optional[dict]:
+    """The subject's first quoted / replied-to post, when it was expanded."""
+    ref = _first_ref(_refs(subject), ref_type)
+    return ref_tweets_map.get(ref["id"]) if ref else None
+
+
+def _entity_list(post: dict, kind: str) -> list[dict]:
+    entities = post.get("entities")
+    values = entities.get(kind) if isinstance(entities, dict) else None
+    return [v for v in values or [] if isinstance(v, dict)]
+
+
+def _handle_in_status_url(post: dict, item_id) -> Optional[str]:
+    """Handle in ``post``'s link to the status ``item_id``, if it has one.
+
+    X also writes these links as ``/i/status/...`` and
+    ``/<user id>/status/...``; neither names the author.
+    """
+    for url in _entity_list(post, "urls"):
+        m = _STATUS_URL.match(url.get("expanded_url") or "")
+        if m and m.group(2) == str(item_id):
+            handle = m.group(1)
+            if handle.lower() != "i" and not handle.isdigit():
+                return handle
+    return None
+
+
+def _handles_in(posts, max_age_days: int) -> dict[str, str]:
+    """{user_id: handle} that ``posts`` state about their authors and the
+    people they mention, at no cost.
+
+    Both sources are written by X and tied to an id: ``entities.mentions``
+    (a retweet mentions the original's author, a reply its parent's) and the
+    link X adds to a post for its own media. Posts older than
+    ``max_age_days`` are ignored since their handles may have changed; among
+    the rest the newest post wins.
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+    dated = []
+    for post in posts:
+        try:
+            created = datetime.fromisoformat(str(post.get("created_at")).replace("Z", "+00:00"))
+            if created >= cutoff:
+                dated.append((created, post))
+        except (ValueError, TypeError):  # missing, malformed or naive date
+            continue
+    out: dict[str, str] = {}
+    for _, post in sorted(dated, key=lambda d: d[0]):
+        for mention in _entity_list(post, "mentions"):
+            if mention.get("id") and mention.get("username"):
+                out[str(mention["id"])] = mention["username"]
+        own = _handle_in_status_url(post, post.get("id"))
+        if own and post.get("author_id"):
+            out[str(post["author_id"])] = own
+    return out
+
+
+def _display_name(user: dict) -> str:
+    """Display name, or ``@handle`` for a user known only by handle."""
+    return user.get("name") or f"@{user['username']}"
 
 
 class TwitterClient:
@@ -263,7 +320,7 @@ class TwitterClient:
                     subject_author = orig_author
                     retweeted_by = {
                         "author_username": author["username"],
-                        "author_name": author["name"],
+                        "author_name": _display_name(author),
                         "item_id": str(tweet["id"]),
                         "created_at": tweet.get("created_at"),
                     }
@@ -279,7 +336,7 @@ class TwitterClient:
                 ref_author = users.get(str(ref_tweet.get("author_id")))
                 quoted_tweet = {
                     "author_username": ref_author["username"] if ref_author else "unknown",
-                    "author_name": ref_author["name"] if ref_author else "Unknown",
+                    "author_name": _display_name(ref_author) if ref_author else "Unknown",
                     "text": _full_tweet_text(ref_tweet),
                     "item_id": str(ref_tweet["id"]),
                 }
@@ -297,7 +354,7 @@ class TwitterClient:
                 parent_author = users.get(str(parent.get("author_id")))
                 reply_to = {
                     "author_username": parent_author["username"] if parent_author else "unknown",
-                    "author_name": parent_author["name"] if parent_author else "Unknown",
+                    "author_name": _display_name(parent_author) if parent_author else "Unknown",
                     "text": _full_tweet_text(parent),
                     "item_id": str(parent["id"]),
                 }
@@ -324,7 +381,7 @@ class TwitterClient:
             "item_id": item_id,
             "content_type": "tweet",
             "author_username": subject_author["username"],
-            "author_name": subject_author["name"],
+            "author_name": _display_name(subject_author),
             "text": full_text,
             "created_at": created_at,
             "is_retweet": is_retweet,
@@ -431,33 +488,52 @@ class TwitterClient:
         """Authors of ``tweets`` and the tweets they reference → {user_id: user}.
 
         Users the response already carries (``includes["users"]``) and
-        ``known`` are used as-is; the rest go through ``_resolve_users``.
+        ``known`` are used as-is; the rest go through ``_resolve_users``,
+        with the handles the posts state for free.
+
+        The link to a quoted post also names its author, but a person can
+        paste one with any handle in it. Such a handle is used only for
+        quote previews in this response: never for a recorded author, and
+        never cached.
         """
         given = {str(k): v for k, v in (known or {}).items()}
         if includes and "users" in includes:
             given.update({str(u["id"]): u for u in includes["users"]})
+        tweets = tweets or []
         # Only authors the normalizer renders for ``tweets``: each one
         # looked up is billed, and a sliced page's includes still carry the
         # dropped posts' references.
-        ids = [
-            p.get("author_id")
-            for t in tweets or []
-            for p in _rendered_posts(t, ref_tweets_map)
-        ]
-        return self._resolve_users(ids, given)
+        recorded, previewed = [], []
+        quote_handles: dict[str, str] = {}
+        for tweet in tweets:
+            subject = _subject(tweet, ref_tweets_map)
+            recorded += [tweet.get("author_id"), subject.get("author_id")]
+            quoted = _preview(subject, "quoted", ref_tweets_map)
+            parent = _preview(subject, "replied_to", ref_tweets_map)
+            previewed += [p.get("author_id") for p in (quoted, parent) if p]
+            handle = _handle_in_status_url(subject, quoted["id"]) if quoted else None
+            if handle:
+                quote_handles[str(quoted.get("author_id"))] = handle
+        for uid in recorded:
+            quote_handles.pop(str(uid), None)
 
-    def _resolve_users(self, user_ids, known=None) -> dict[str, dict]:
+        free = _handles_in([*tweets, *ref_tweets_map.values()], self.user_cache_days)
+        return self._resolve_users(recorded + previewed, given, free, quote_handles)
+
+    def _resolve_users(self, user_ids, known=None, free=None, unverified=None) -> dict[str, dict]:
         """{user_id: {id, username, name}} for ``user_ids``.
 
         Order: ``known``, this client's memory, ``user_store`` (fresh
-        entries only), then one batched X lookup per 100 still missing,
-        which is written back to the store. Ids X cannot resolve
-        (suspended, deleted) are absent and their tweets are skipped as
-        before.
+        entries only), ``free`` ({id: handle}, cached without a display
+        name), ``unverified`` ({id: handle}, used once and not cached), then
+        one batched X lookup per 100 still missing, which is written back to
+        the store. Ids X cannot resolve (suspended, deleted) are absent and
+        their tweets are skipped as before.
         """
         users = dict(known or {})
         want = [str(i) for i in dict.fromkeys(user_ids) if i and str(i) not in users]
         missing = []
+        store_read = True
         oldest = time.monotonic() - self.user_cache_days * 86400
         for uid in want:
             hit = self._users.get(uid)
@@ -472,12 +548,33 @@ class TwitterClient:
             except Exception as e:
                 logger.warning("X user cache read failed, looking up on X: %s", e)
                 cached = {}
+                store_read = False
             # Stamped now although the row may be older: at worst a name is
             # 2x the TTL old before this process looks it up again.
             now = time.monotonic()
             self._users.update({uid: (u, now) for uid, u in cached.items()})
             users.update(cached)
             missing = [uid for uid in missing if uid not in cached]
+
+        from_posts = [
+            {"id": uid, "username": free[uid], "name": None} for uid in missing if uid in (free or {})
+        ]
+        if from_posts:
+            # After a failed read the store may hold these users with their
+            # display names, so leave its rows alone.
+            self._remember(from_posts, persist=store_read)
+            users.update({u["id"]: u for u in from_posts})
+            missing = [uid for uid in missing if uid not in users]
+
+        for uid in missing:
+            if uid in (unverified or {}):
+                users[uid] = {"id": uid, "username": unverified[uid], "name": None}
+        missing = [uid for uid in missing if uid not in users]
+        if want:
+            logger.info(
+                "X authors: %d wanted, %d handles from posts, %d to look up",
+                len(want), len(from_posts), len(missing),
+            )
 
         if missing:
             fetched = self._lookup_users(missing)
@@ -546,13 +643,13 @@ class TwitterClient:
     def _user_record(user: dict) -> dict:
         return {"id": str(user["id"]), "username": user["username"], "name": user.get("name")}
 
-    def _remember(self, users: list[dict]) -> None:
-        """Keep ``users`` in memory and write them to the store."""
+    def _remember(self, users: list[dict], persist: bool = True) -> None:
+        """Keep ``users`` in memory and, with ``persist``, in the store."""
         if not users:
             return
         now = time.monotonic()
         self._users.update({u["id"]: (u, now) for u in users})
-        if self.user_store is not None:
+        if persist and self.user_store is not None:
             try:
                 self.user_store.save_x_users(users)
             except Exception as e:

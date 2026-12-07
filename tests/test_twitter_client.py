@@ -1,5 +1,6 @@
 """Tests for TwitterClient (xdk-based)."""
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -905,3 +906,122 @@ class TestRenderedAuthorsOnly:
 
         assert out[0]["reply_to"]["author_username"] == "bob"
         assert out[0]["raw_data"]["referenced_tweets"] == [{"type": "replied_to", "id": "50"}]
+
+
+# --- handles the posts already carry (no paid lookup) ---
+
+
+def _ago(days):
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def _mentions(*users):
+    return {"mentions": [{"start": 0, "end": 1, "id": i, "username": u} for i, u in users]}
+
+
+def _link(url):
+    return {"urls": [{"expanded_url": url}]}
+
+
+class TestFreeHandles:
+    ALICE = _make_user("100", "alice", "Alice")
+
+    def _fetch(self, tc, tweets, refs=(), store=None):
+        tc.user_store = store or FakeUserStore([self.ALICE])
+        tc.client.posts.get_by_ids.return_value = _resp(tweets, {"tweets": list(refs)})
+        return tc.fetch_tweets([t["id"] for t in tweets])
+
+    def _looked_up(self, tc):
+        return [i for c in tc.client.users.get_by_ids.call_args_list for i in c[1]["ids"]]
+
+    def test_retweet_original_author_from_mention(self, twitter_client):
+        rt = _make_tweet(1, created_at=_ago(0), entities=_mentions(("200", "bob")),
+                         referenced_tweets=[{"type": "retweeted", "id": "10"}])
+        out = self._fetch(twitter_client, [rt], [_make_tweet(10, author_id="200", created_at=_ago(400))])
+
+        assert (out[0]["item_id"], out[0]["author_username"], out[0]["author_name"]) == ("10", "bob", "@bob")
+        assert out[0]["retweeted_by"]["author_name"] == "Alice"
+        assert self._looked_up(twitter_client) == []
+        assert twitter_client.user_store.saved == [{"id": "200", "username": "bob", "name": None}]
+
+    def test_reply_parent_author_from_mention(self, twitter_client):
+        reply = _make_tweet(1, created_at=_ago(0), entities=_mentions(("200", "bob")),
+                            referenced_tweets=[{"type": "replied_to", "id": "10"}])
+        out = self._fetch(twitter_client, [reply], [_make_tweet(10, author_id="200")])
+        assert out[0]["reply_to"]["author_username"] == "bob"
+        assert self._looked_up(twitter_client) == []
+
+    def test_author_from_own_media_link(self, twitter_client):
+        post = _make_tweet(5, author_id="200", created_at=_ago(0),
+                           entities=_link("https://x.com/bob/status/5/photo/1"))
+        out = self._fetch(twitter_client, [post])
+        assert out[0]["url"] == "https://twitter.com/bob/status/5"
+        assert self._looked_up(twitter_client) == []
+
+    def test_link_to_another_post_does_not_name_the_author(self, twitter_client):
+        post = _make_tweet(5, author_id="200", created_at=_ago(0),
+                           entities=_link("https://x.com/carol/status/55/photo/1"))
+        self._fetch(twitter_client, [post])
+        assert self._looked_up(twitter_client) == ["200"]
+
+    @pytest.mark.parametrize("created_at", [_ago(31), None, "junk", "2099-01-01T00:00:00"])
+    def test_old_or_undated_posts_are_not_trusted(self, twitter_client, created_at):
+        post = _make_tweet(5, author_id="200", created_at=created_at,
+                           entities=_link("https://x.com/bob/status/5/photo/1"))
+        self._fetch(twitter_client, [post])
+        assert self._looked_up(twitter_client) == ["200"]
+
+    def test_newest_post_wins(self, twitter_client):
+        new = _make_tweet(2, author_id="100", created_at=_ago(0), entities=_mentions(("200", "renamed")))
+        old = _make_tweet(1, author_id="200", created_at=_ago(5),
+                          entities=_link("https://x.com/before/status/1/photo/1"))
+        out = {t["item_id"]: t for t in self._fetch(twitter_client, [new, old])}
+        assert out["1"]["author_username"] == "renamed"
+
+    def test_cached_user_keeps_name(self, twitter_client):
+        post = _make_tweet(1, author_id="100", created_at=_ago(0), entities=_mentions(("100", "other")))
+        out = self._fetch(twitter_client, [post])
+        assert (out[0]["author_username"], out[0]["author_name"]) == ("alice", "Alice")
+        assert twitter_client.user_store.saved == []
+
+    def test_not_persisted_after_failed_store_read(self, twitter_client):
+        post = _make_tweet(5, author_id="200", created_at=_ago(0),
+                           entities=_link("https://x.com/bob/status/5/photo/1"))
+        out = self._fetch(twitter_client, [post], store=FakeUserStore(fail_reads=True))
+        assert out[0]["author_username"] == "bob"
+        assert twitter_client.user_store.saved == []
+
+    def _quote(self, url, item_id=1):
+        return _make_tweet(item_id, created_at=_ago(0), entities=_link(url),
+                           referenced_tweets=[{"type": "quoted", "id": "50"}])
+
+    def test_quote_link_names_preview_but_is_not_cached(self, twitter_client):
+        out = self._fetch(twitter_client, [self._quote("https://twitter.com/bob/status/50")],
+                          [_make_tweet(50, author_id="200")])
+        assert out[0]["quoted_tweet"]["author_username"] == "bob"
+        assert out[0]["quoted_tweet"]["author_name"] == "@bob"
+        assert self._looked_up(twitter_client) == []
+        assert twitter_client.user_store.saved == []
+        assert "200" not in twitter_client._users
+
+    @pytest.mark.parametrize("who", ["i", "64844802"])
+    def test_quote_link_without_handle_is_looked_up(self, twitter_client, who):
+        self._fetch(twitter_client, [self._quote(f"https://x.com/{who}/status/50")],
+                    [_make_tweet(50, author_id="200")])
+        assert self._looked_up(twitter_client) == ["200"]
+
+    def test_quote_link_never_names_a_recorded_author(self, twitter_client):
+        twitter_client.client.users.get_by_ids.return_value = _resp([_make_user("200", "bob", "Bob")])
+        quoted = _make_tweet(50, author_id="200")
+        out = self._fetch(twitter_client, [self._quote("https://x.com/wrong/status/50"), quoted], [quoted])
+        assert self._looked_up(twitter_client) == ["200"]
+        assert out[0]["quoted_tweet"]["author_username"] == "bob"
+        assert out[1]["author_username"] == "bob"
+
+    def test_malformed_entities_fall_back_to_lookup(self, twitter_client):
+        posts = [
+            _make_tweet(1, author_id="200", created_at=_ago(0), entities={"mentions": None, "urls": ["x", {}]}),
+            _make_tweet(2, author_id="200", created_at=_ago(0), entities={"mentions": [{"username": "bob"}, None]}),
+        ]
+        self._fetch(twitter_client, posts)
+        assert self._looked_up(twitter_client) == ["200"]
