@@ -999,7 +999,9 @@ class DatabaseClient:
     ) -> dict[str, dict]:
         """Cached X authors by handle, updated within ``max_age_days`` →
         {lowercase username: {id, username, name}}. When a handle moved
-        between accounts, the most recently confirmed row wins."""
+        between accounts, the most recently confirmed row wins. Rows without
+        a name are skipped: their handle was read from a post, not confirmed
+        by X, and a starred author must not follow it to another account."""
         names = list(dict.fromkeys(u.lower().lstrip("@") for u in usernames if u))
         if not names:
             return {}
@@ -1008,6 +1010,7 @@ class DatabaseClient:
             self.client.table("x_users")
             .select("user_id,username,name")
             .in_("username_lc", names)
+            .not_.is_("name", "null")
             .gte("updated_at", cutoff)
             .order("updated_at", desc=True)
             .execute()
@@ -1020,15 +1023,21 @@ class DatabaseClient:
             )
         return out
 
-    def save_x_users(self, users: list[dict]) -> None:
-        """Upsert X authors ({id, username, name}) and stamp them fresh."""
+    def save_x_users(self, users: list[dict], overwrite: bool = True) -> None:
+        """Upsert X authors ({id, username, name}) and stamp them fresh.
+
+        ``overwrite=False`` only adds missing rows (ON CONFLICT DO NOTHING):
+        a handle read from a post must not replace a name X confirmed, even
+        an expired one or one saved meanwhile by another process."""
         records = [
             {"user_id": str(u["id"]), "username": u["username"], "name": u.get("name"), "updated_at": _now()}
             for u in users
             if u.get("id") and u.get("username")
         ]
         if records:
-            self.client.table("x_users").upsert(records, on_conflict="user_id").execute()
+            self.client.table("x_users").upsert(
+                records, on_conflict="user_id", ignore_duplicates=not overwrite
+            ).execute()
 
     # =============================================================== feeds
 

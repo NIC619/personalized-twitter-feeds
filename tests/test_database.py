@@ -480,7 +480,8 @@ class TestXUsers:
 
     def test_get_x_users_by_username_fresh_newest_wins(self, db):
         sel = db.client.table.return_value.select.return_value
-        q = sel.in_.return_value.gte.return_value.order.return_value
+        named = sel.in_.return_value.not_.is_
+        q = named.return_value.gte.return_value.order.return_value
         q.execute.return_value = MagicMock(data=[
             {"user_id": "2", "username": "Alice", "name": "Newer owner"},
             {"user_id": "1", "username": "alice", "name": "Older owner"},
@@ -488,9 +489,10 @@ class TestXUsers:
 
         out = db.get_x_users_by_username(["@Alice"], max_age_days=30)
 
+        assert named.call_args[0] == ("name", "null")  # handles read from posts are unconfirmed
         assert sel.in_.call_args[0] == ("username_lc", ["alice"])
-        assert sel.in_.return_value.gte.call_args[0][0] == "updated_at"
-        assert sel.in_.return_value.gte.return_value.order.call_args == (("updated_at",), {"desc": True})
+        assert named.return_value.gte.call_args[0][0] == "updated_at"
+        assert named.return_value.gte.return_value.order.call_args == (("updated_at",), {"desc": True})
         assert out == {"alice": {"id": "2", "username": "Alice", "name": "Newer owner"}}
         assert db.get_x_users_by_username([]) == {}
 
@@ -499,7 +501,11 @@ class TestXUsers:
         records = db.client.table.return_value.upsert.call_args[0][0]
         assert [r["user_id"] for r in records] == ["1"]
         assert records[0]["updated_at"]
-        assert db.client.table.return_value.upsert.call_args[1] == {"on_conflict": "user_id"}
+        assert db.client.table.return_value.upsert.call_args[1] == {"on_conflict": "user_id", "ignore_duplicates": False}
+
+    def test_save_x_users_without_overwrite_only_inserts(self, db):
+        db.save_x_users([{"id": "1", "username": "a", "name": None}], overwrite=False)
+        assert db.client.table.return_value.upsert.call_args[1]["ignore_duplicates"] is True
 
 
 class TestReasonPromptLink:
