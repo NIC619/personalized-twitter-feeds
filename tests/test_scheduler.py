@@ -13,6 +13,7 @@ def components():
     twitter = MagicMock()
     claude = MagicMock()
     telegram = AsyncMock()
+    telegram.chat_id = "12345"
     db = MagicMock()
     db.get_scored_ids.return_value = set()
     db.get_latest_profiles.return_value = {}
@@ -558,7 +559,7 @@ class TestResendUnsent:
         curator.telegram.send_daily_digest = AsyncMock(side_effect=digest)
         assert await curator.resend_unsent(hours=24) == 1
         curator.db.get_unsent_filtered.assert_called_once_with(hours=24)
-        curator.db.mark_item_sent.assert_called_once_with("1", 11)
+        curator.db.mark_item_sent.assert_called_once_with("1", 11, 12345)
 
     @pytest.mark.asyncio
     async def test_nothing_to_resend(self, curator):
@@ -630,7 +631,7 @@ class TestInbox:
         mailbox.acknowledge.assert_called_once_with("7")  # the failed one stays unseen
         newsletter.forget_email.assert_called_once()  # only the acknowledged one
         assert newsletter.forget_email.call_args.args[0]["uid"] == "7"
-        db.mark_item_sent.assert_called_once_with("n1", 501)
+        db.mark_item_sent.assert_called_once_with("n1", 501, 12345)
 
     @pytest.mark.asyncio
     async def test_delivery_failure_leaves_email_unseen_and_retries_only_unsent(self, components):

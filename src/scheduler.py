@@ -223,7 +223,9 @@ class DailyCurator:
         """Record one delivery as soon as Telegram confirms it, so a failure
         later in the batch cannot make ``--resend-unsent`` send it again."""
         try:
-            await asyncio.to_thread(self.db.mark_item_sent, item["item_id"], message_id)
+            await asyncio.to_thread(
+                self.db.mark_item_sent, item["item_id"], message_id, int(self.telegram.chat_id),
+            )
         except Exception as e:
             logger.warning(f"mark_item_sent failed for {item['item_id']}: {e}")
 

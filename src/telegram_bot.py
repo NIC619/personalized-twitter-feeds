@@ -179,6 +179,7 @@ class TelegramCurator(
         self._prompt_meta: dict[str, "PromptMeta"] = {}  # item_id → which vote its prompt is for
         self._vote_signals: dict[str, tuple[int, Optional[int], bool]] = {}  # item_id → (generation, inserted row id, insert failed)
         self._staged_prompts: dict[str, int] = {}  # item_id → prompt msg whose reason rides the pending save
+        self._prompt_edit_lock = asyncio.Lock()  # prompt edits reach Telegram in call order
         self._linked_prompts: set[int] = set()  # prompt msg ids already linked to their vote row
         self._closed_prompts: dict[int, None] = {}  # recently closed prompt msg ids (insertion-ordered)
         self._feed_list: dict[str, list[dict]] = {}  # chat_id → feeds shown by /feed list

@@ -208,31 +208,35 @@ class DatabaseClient:
             scored.update(row["item_id"] for row in result.data or [])
         return scored
 
-    def mark_item_sent(self, item_id: str, telegram_message_id: int) -> None:
-        """Mark an item as sent to Telegram."""
+    def mark_item_sent(self, item_id: str, telegram_message_id: int, chat_id: int) -> None:
+        """Mark an item as sent to Telegram, as this message of this chat."""
         try:
             self.client.table("items").update(
-                {"sent_to_telegram": _now(), "telegram_message_id": telegram_message_id}
+                {
+                    "sent_to_telegram": _now(),
+                    "telegram_message_id": telegram_message_id,
+                    "telegram_chat_id": chat_id,
+                }
             ).eq("item_id", item_id).execute()
             logger.info(f"Marked item {item_id} as sent")
         except Exception as e:
             logger.error(f"Error marking item as sent: {e}")
             raise
 
-    def get_item_by_message_id(self, telegram_message_id: int) -> Optional[dict]:
-        """Find the item that was sent as a given Telegram message."""
-        try:
-            result = (
-                self.client.table("items")
-                .select("*")
-                .eq("telegram_message_id", telegram_message_id)
-                .limit(1)
-                .execute()
-            )
-            return result.data[0] if result.data else None
-        except Exception as e:
-            logger.error(f"Error looking up item by message id: {e}")
-            return None
+    def get_item_by_message_id(self, telegram_message_id: int, chat_id: int) -> Optional[dict]:
+        """Find the item that was sent as a given message of a given chat.
+        Message ids restart in every chat, so the id alone can name an item
+        sent long ago to another one. Errors propagate: a failed lookup is
+        not "no item"."""
+        result = (
+            self.client.table("items")
+            .select("*")
+            .eq("telegram_message_id", telegram_message_id)
+            .eq("telegram_chat_id", chat_id)
+            .limit(1)
+            .execute()
+        )
+        return result.data[0] if result.data else None
 
     def search_items_text(self, query: str, limit: int = 20, domain: Optional[str] = None) -> list[dict]:
         """Case-insensitive substring search over item text/title (fallback search)."""

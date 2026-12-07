@@ -213,6 +213,34 @@ def reason_done_text(vote: Vote, reason: str) -> str:
     return f"{vote_label(vote)} ✅ <i>{reason}</i>"
 
 
+def reason_skipped_text(vote: Optional[Vote]) -> str:
+    return f"{vote_label(vote) if vote else '✔'} (no reason)"
+
+
+# What an expired prompt is edited to.
+VOTE_CHANGED = "⌛ This vote changed; reason not saved."
+VOTE_GONE = "⌛ This vote changed or was removed; reason not saved."
+PROMPT_LOST = "⌛ Couldn't recover this reason prompt; reason not saved."
+PROMPT_OUTDATED = "⌛ Outdated prompt; use the newer one."
+VOTE_UNSAVED = "⚠️ This vote didn't save, so neither did its reason. Please vote again."
+_EXPIRED_TEXTS = (VOTE_CHANGED, VOTE_GONE, PROMPT_LOST, PROMPT_OUTDATED, VOTE_UNSAVED)
+
+
+def is_closed_reason_message(text: Optional[str]) -> bool:
+    """True for a reason prompt that is no longer open: confirmed, skipped,
+    expired, or left in the ✏️ mode used before 2026-12-05, which replaced
+    the whole prompt with the instruction. A guess from the text alone: rule
+    out an item message first."""
+    if not text:
+        return False
+    if text == REASON_EDIT_SUFFIX.strip() or text in _EXPIRED_TEXTS:
+        return True
+    label, _, rest = text.partition(" ")
+    if label not in (STRONG_LABEL, UP_LABEL, DOWN_LABEL, "✔"):
+        return False
+    return rest.startswith("✅ ") or rest == "(no reason)"
+
+
 # Exact headings reason_prompt_text emits, mapped back to their vote.
 _PROMPT_HEADINGS = {
     f"{STRONG_LABEL} Loved": Vote("up", 2),
