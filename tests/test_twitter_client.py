@@ -632,9 +632,11 @@ class FakeUserStore:
         by_name = {u["username"].lower(): u for u in self.users.values()}
         return {n: by_name[n] for n in names if n in by_name}
 
-    def save_x_users(self, users):
+    def save_x_users(self, users, overwrite=True):
         self.saved += users
-        self.users.update({u["id"]: u for u in users})
+        for u in users:
+            if overwrite or u["id"] not in self.users:
+                self.users[u["id"]] = u
 
 
 def _resp(data, includes=None):
@@ -923,6 +925,10 @@ def _link(url):
     return {"urls": [{"expanded_url": url}]}
 
 
+def _media(url):
+    return {"urls": [{"expanded_url": url, "display_url": "pic.x.com/a", "media_key": "3_1"}]}
+
+
 class TestFreeHandles:
     ALICE = _make_user("100", "alice", "Alice")
 
@@ -953,28 +959,28 @@ class TestFreeHandles:
 
     def test_author_from_own_media_link(self, twitter_client):
         post = _make_tweet(5, author_id="200", created_at=_ago(0),
-                           entities=_link("https://x.com/bob/status/5/photo/1"))
+                           entities=_media("https://x.com/bob/status/5/photo/1"))
         out = self._fetch(twitter_client, [post])
         assert out[0]["url"] == "https://twitter.com/bob/status/5"
         assert self._looked_up(twitter_client) == []
 
     def test_link_to_another_post_does_not_name_the_author(self, twitter_client):
         post = _make_tweet(5, author_id="200", created_at=_ago(0),
-                           entities=_link("https://x.com/carol/status/55/photo/1"))
+                           entities=_media("https://x.com/carol/status/55/photo/1"))
         self._fetch(twitter_client, [post])
         assert self._looked_up(twitter_client) == ["200"]
 
     @pytest.mark.parametrize("created_at", [_ago(31), None, "junk", "2099-01-01T00:00:00"])
     def test_old_or_undated_posts_are_not_trusted(self, twitter_client, created_at):
         post = _make_tweet(5, author_id="200", created_at=created_at,
-                           entities=_link("https://x.com/bob/status/5/photo/1"))
+                           entities=_media("https://x.com/bob/status/5/photo/1"))
         self._fetch(twitter_client, [post])
         assert self._looked_up(twitter_client) == ["200"]
 
     def test_newest_post_wins(self, twitter_client):
         new = _make_tweet(2, author_id="100", created_at=_ago(0), entities=_mentions(("200", "renamed")))
         old = _make_tweet(1, author_id="200", created_at=_ago(5),
-                          entities=_link("https://x.com/before/status/1/photo/1"))
+                          entities=_media("https://x.com/before/status/1/photo/1"))
         out = {t["item_id"]: t for t in self._fetch(twitter_client, [new, old])}
         assert out["1"]["author_username"] == "renamed"
 
@@ -984,12 +990,43 @@ class TestFreeHandles:
         assert (out[0]["author_username"], out[0]["author_name"]) == ("alice", "Alice")
         assert twitter_client.user_store.saved == []
 
-    def test_not_persisted_after_failed_store_read(self, twitter_client):
+    @pytest.mark.parametrize("entities", [
+        _link("https://x.com/bob/status/5/photo/1"),    # typed, not an attachment
+        _media("https://x.com/bob/status/5"),           # no attachment segment
+        _media("https://x.com/bob/status/5abc/photo/1"),
+        _media("https://x.com/bob/status/5/photo/1x"),
+    ])
+    def test_only_attachment_links_name_the_author(self, twitter_client, entities):
+        self._fetch(twitter_client, [_make_tweet(5, author_id="200", created_at=_ago(0), entities=entities)])
+        assert self._looked_up(twitter_client) == ["200"]
+
+    def test_stored_row_survives_expiry_and_failed_reads(self, twitter_client):
         post = _make_tweet(5, author_id="200", created_at=_ago(0),
-                           entities=_link("https://x.com/bob/status/5/photo/1"))
-        out = self._fetch(twitter_client, [post], store=FakeUserStore(fail_reads=True))
-        assert out[0]["author_username"] == "bob"
-        assert twitter_client.user_store.saved == []
+                           entities=_media("https://x.com/bob/status/5/photo/1"))
+        for fail in (False, True):
+            store = FakeUserStore([_make_user("200", "bob", "Bob")], fail_reads=fail)
+            store.get_x_users = MagicMock(return_value={}, side_effect=RuntimeError("down") if fail else None)
+            twitter_client._users.clear()
+            out = self._fetch(twitter_client, [post], store=store)
+            assert out[0]["author_username"] == "bob"
+            assert store.users["200"]["name"] == "Bob"
+
+    @pytest.mark.parametrize("entities", [
+        "junk", {"mentions": 1, "urls": 1}, {"urls": [{"expanded_url": 1, "media_key": "3_1"}]},
+        {"mentions": [{"id": "200", "username": 7}, {"id": ["200"], "username": "bob"},
+                      {"id": "200", "username": "not a handle"}]},
+    ])
+    def test_badly_typed_entities_are_ignored(self, twitter_client, entities):
+        posts = [_make_tweet(1, author_id="200", created_at=_ago(0), entities=entities), _make_tweet(2)]
+        unused = _make_tweet(99, author_id="900", created_at=_ago(0), entities=entities)
+        out = self._fetch(twitter_client, posts, [unused])
+        assert [t["item_id"] for t in out] == ["2"]
+        assert self._looked_up(twitter_client) == ["200"]
+
+    def test_article_url_reader_tolerates_bad_entities(self, twitter_client):
+        for urls in (1, [None, {"expanded_url": 1}]):
+            tweet = {"article": {"title": "T"}, "entities": {"urls": urls}}
+            assert twitter_client._extract_article(tweet)["url"] is None
 
     def _quote(self, url, item_id=1):
         return _make_tweet(item_id, created_at=_ago(0), entities=_link(url),

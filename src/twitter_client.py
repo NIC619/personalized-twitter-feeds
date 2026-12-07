@@ -36,8 +36,10 @@ TRANSIENT_ERRORS = (
 )
 
 _STATUS_URL = re.compile(
-    r"https?://(?:www\.|mobile\.)?(?:twitter|x)\.com/(\w{1,15})/status/(\d+)", re.I | re.A
+    r"https?://(?:www\.|mobile\.)?(?:twitter|x)\.com/(\w{1,15})/status/(\d+)(/(?:photo|video)/\d+)?/?(?:[?#].*)?",
+    re.I | re.A,
 )
+_HANDLE = re.compile(r"\w{1,15}", re.A)
 
 
 def _full_tweet_text(tweet: dict) -> str:
@@ -80,21 +82,29 @@ def _preview(subject: dict, ref_type: str, ref_tweets_map: dict) -> Optional[dic
 def _entity_list(post: dict, kind: str) -> list[dict]:
     entities = post.get("entities")
     values = entities.get(kind) if isinstance(entities, dict) else None
-    return [v for v in values or [] if isinstance(v, dict)]
+    return [v for v in values if isinstance(v, dict)] if isinstance(values, list) else []
 
 
-def _handle_in_status_url(post: dict, item_id) -> Optional[str]:
+def _handle_in_status_url(post: dict, item_id, own_media: bool = False) -> Optional[str]:
     """Handle in ``post``'s link to the status ``item_id``, if it has one.
+
+    ``own_media`` accepts only the link X adds for an attachment: it carries
+    a ``media_key`` and ends in ``/photo/N`` or ``/video/N``. A link a person
+    typed has no ``media_key``.
 
     X also writes these links as ``/i/status/...`` and
     ``/<user id>/status/...``; neither names the author.
     """
     for url in _entity_list(post, "urls"):
-        m = _STATUS_URL.match(url.get("expanded_url") or "")
-        if m and m.group(2) == str(item_id):
-            handle = m.group(1)
-            if handle.lower() != "i" and not handle.isdigit():
-                return handle
+        expanded = url.get("expanded_url")
+        m = _STATUS_URL.fullmatch(expanded) if isinstance(expanded, str) else None
+        if not m or m.group(2) != str(item_id):
+            continue
+        if own_media and not (url.get("media_key") and m.group(3)):
+            continue
+        handle = m.group(1)
+        if handle.lower() != "i" and not handle.isdigit():
+            return handle
     return None
 
 
@@ -120,9 +130,10 @@ def _handles_in(posts, max_age_days: int) -> dict[str, str]:
     out: dict[str, str] = {}
     for _, post in sorted(dated, key=lambda d: d[0]):
         for mention in _entity_list(post, "mentions"):
-            if mention.get("id") and mention.get("username"):
-                out[str(mention["id"])] = mention["username"]
-        own = _handle_in_status_url(post, post.get("id"))
+            uid, handle = mention.get("id"), mention.get("username")
+            if isinstance(uid, (str, int)) and uid and isinstance(handle, str) and _HANDLE.fullmatch(handle):
+                out[str(uid)] = handle
+        own = _handle_in_status_url(post, post.get("id"), own_media=True)
         if own and post.get("author_id"):
             out[str(post["author_id"])] = own
     return out
@@ -533,7 +544,6 @@ class TwitterClient:
         users = dict(known or {})
         want = [str(i) for i in dict.fromkeys(user_ids) if i and str(i) not in users]
         missing = []
-        store_read = True
         oldest = time.monotonic() - self.user_cache_days * 86400
         for uid in want:
             hit = self._users.get(uid)
@@ -548,7 +558,6 @@ class TwitterClient:
             except Exception as e:
                 logger.warning("X user cache read failed, looking up on X: %s", e)
                 cached = {}
-                store_read = False
             # Stamped now although the row may be older: at worst a name is
             # 2x the TTL old before this process looks it up again.
             now = time.monotonic()
@@ -560,9 +569,7 @@ class TwitterClient:
             {"id": uid, "username": free[uid], "name": None} for uid in missing if uid in (free or {})
         ]
         if from_posts:
-            # After a failed read the store may hold these users with their
-            # display names, so leave its rows alone.
-            self._remember(from_posts, persist=store_read)
+            self._remember(from_posts, confirmed=False)
             users.update({u["id"]: u for u in from_posts})
             missing = [uid for uid in missing if uid not in users]
 
@@ -643,15 +650,16 @@ class TwitterClient:
     def _user_record(user: dict) -> dict:
         return {"id": str(user["id"]), "username": user["username"], "name": user.get("name")}
 
-    def _remember(self, users: list[dict], persist: bool = True) -> None:
-        """Keep ``users`` in memory and, with ``persist``, in the store."""
+    def _remember(self, users: list[dict], confirmed: bool = True) -> None:
+        """Keep ``users`` in memory and write them to the store. Users not
+        ``confirmed`` by X never replace a row the store already has."""
         if not users:
             return
         now = time.monotonic()
         self._users.update({u["id"]: (u, now) for u in users})
-        if persist and self.user_store is not None:
+        if self.user_store is not None:
             try:
-                self.user_store.save_x_users(users)
+                self.user_store.save_x_users(users, overwrite=confirmed)
             except Exception as e:
                 logger.warning("X user cache write failed: %s", e)
 
@@ -857,13 +865,11 @@ class TwitterClient:
 
         article_body = article_data.get("plain_text")
         article_url = None
-        entities = tweet.get("entities")
-        if entities and "urls" in entities:
-            for url_entity in entities["urls"]:
-                expanded = url_entity.get("expanded_url") or url_entity.get("unwound_url", "")
-                if "/article/" in expanded:
-                    article_url = expanded
-                    break
+        for url_entity in _entity_list(tweet, "urls"):
+            expanded = url_entity.get("expanded_url") or url_entity.get("unwound_url")
+            if isinstance(expanded, str) and "/article/" in expanded:
+                article_url = expanded
+                break
 
         return {
             "title": article_title,

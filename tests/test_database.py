@@ -501,7 +501,11 @@ class TestXUsers:
         records = db.client.table.return_value.upsert.call_args[0][0]
         assert [r["user_id"] for r in records] == ["1"]
         assert records[0]["updated_at"]
-        assert db.client.table.return_value.upsert.call_args[1] == {"on_conflict": "user_id"}
+        assert db.client.table.return_value.upsert.call_args[1] == {"on_conflict": "user_id", "ignore_duplicates": False}
+
+    def test_save_x_users_without_overwrite_only_inserts(self, db):
+        db.save_x_users([{"id": "1", "username": "a", "name": None}], overwrite=False)
+        assert db.client.table.return_value.upsert.call_args[1]["ignore_duplicates"] is True
 
 
 class TestReasonPromptLink:

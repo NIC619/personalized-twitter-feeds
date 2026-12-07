@@ -1023,15 +1023,21 @@ class DatabaseClient:
             )
         return out
 
-    def save_x_users(self, users: list[dict]) -> None:
-        """Upsert X authors ({id, username, name}) and stamp them fresh."""
+    def save_x_users(self, users: list[dict], overwrite: bool = True) -> None:
+        """Upsert X authors ({id, username, name}) and stamp them fresh.
+
+        ``overwrite=False`` only adds missing rows (ON CONFLICT DO NOTHING):
+        a handle read from a post must not replace a name X confirmed, even
+        an expired one or one saved meanwhile by another process."""
         records = [
             {"user_id": str(u["id"]), "username": u["username"], "name": u.get("name"), "updated_at": _now()}
             for u in users
             if u.get("id") and u.get("username")
         ]
         if records:
-            self.client.table("x_users").upsert(records, on_conflict="user_id").execute()
+            self.client.table("x_users").upsert(
+                records, on_conflict="user_id", ignore_duplicates=not overwrite
+            ).execute()
 
     # =============================================================== feeds
 
