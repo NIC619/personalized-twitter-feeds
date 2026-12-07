@@ -100,7 +100,8 @@ def _handle_in_status_url(post: dict, item_id, own_media: bool = False) -> Optio
         m = _STATUS_URL.fullmatch(expanded) if isinstance(expanded, str) else None
         if not m or m.group(2) != str(item_id):
             continue
-        if own_media and not (url.get("media_key") and m.group(3)):
+        key = url.get("media_key")
+        if own_media and not (isinstance(key, str) and key and m.group(3)):
             continue
         handle = m.group(1)
         if handle.lower() != "i" and not handle.isdigit():
@@ -534,9 +535,10 @@ class TwitterClient:
     def _resolve_users(self, user_ids, known=None, free=None, unverified=None) -> dict[str, dict]:
         """{user_id: {id, username, name}} for ``user_ids``.
 
-        Order: ``known``, this client's memory, ``user_store`` (fresh
-        entries only), ``free`` ({id: handle}, cached without a display
-        name), ``unverified`` ({id: handle}, used once and not cached), then
+        Order: ``known``, users X confirmed in this client's memory,
+        ``user_store`` (fresh entries only), ``free`` ({id: handle}, cached
+        without a display name), handles remembered from earlier posts,
+        ``unverified`` ({id: handle}, used once and not cached), then
         one batched X lookup per 100 still missing, which is written back to
         the store. Ids X cannot resolve (suspended, deleted) are absent and
         their tweets are skipped as before.
@@ -544,13 +546,17 @@ class TwitterClient:
         users = dict(known or {})
         want = [str(i) for i in dict.fromkeys(user_ids) if i and str(i) not in users]
         missing = []
+        remembered = {}  # known only by handle: a fresh store row goes first
         oldest = time.monotonic() - self.user_cache_days * 86400
         for uid in want:
             hit = self._users.get(uid)
-            if hit and hit[1] >= oldest:
+            fresh = hit is not None and hit[1] >= oldest
+            if fresh and hit[0].get("name"):
                 users[uid] = hit[0]
-            else:
-                missing.append(uid)
+                continue
+            if fresh:
+                remembered[uid] = hit[0]
+            missing.append(uid)
 
         if missing and self.user_store is not None:
             try:
@@ -574,7 +580,9 @@ class TwitterClient:
             missing = [uid for uid in missing if uid not in users]
 
         for uid in missing:
-            if uid in (unverified or {}):
+            if uid in remembered:
+                users[uid] = remembered[uid]
+            elif uid in (unverified or {}):
                 users[uid] = {"id": uid, "username": unverified[uid], "name": None}
         missing = [uid for uid in missing if uid not in users]
         if want:

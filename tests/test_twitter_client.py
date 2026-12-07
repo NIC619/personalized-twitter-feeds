@@ -995,10 +995,28 @@ class TestFreeHandles:
         _media("https://x.com/bob/status/5"),           # no attachment segment
         _media("https://x.com/bob/status/5abc/photo/1"),
         _media("https://x.com/bob/status/5/photo/1x"),
+        *({"urls": [{"expanded_url": "https://x.com/bob/status/5/photo/1", "media_key": k}]}
+          for k in (True, 3, {"a": 1}, "")),
     ])
     def test_only_attachment_links_name_the_author(self, twitter_client, entities):
         self._fetch(twitter_client, [_make_tweet(5, author_id="200", created_at=_ago(0), entities=entities)])
         assert self._looked_up(twitter_client) == ["200"]
+
+    def test_confirmed_store_row_beats_remembered_handle(self, twitter_client):
+        post = _make_tweet(5, author_id="200", created_at=_ago(0),
+                           entities=_media("https://x.com/old/status/5/photo/1"))
+        store = FakeUserStore([_make_user("200", "bob", "Bob")], fail_reads=True)
+        assert self._fetch(twitter_client, [post], store=store)[0]["author_username"] == "old"
+
+        store.fail_reads = False
+        out = self._fetch(twitter_client, [post], store=store)
+        assert (out[0]["author_username"], out[0]["author_name"]) == ("bob", "Bob")
+
+    def test_remembered_handle_still_avoids_lookup(self, twitter_client):
+        twitter_client._remember([{"id": "200", "username": "bob", "name": None}], confirmed=False)
+        out = self._fetch(twitter_client, [_make_tweet(6, author_id="200")], store=FakeUserStore(fail_reads=True))
+        assert out[0]["author_username"] == "bob"
+        assert self._looked_up(twitter_client) == []
 
     def test_stored_row_survives_expiry_and_failed_reads(self, twitter_client):
         post = _make_tweet(5, author_id="200", created_at=_ago(0),
