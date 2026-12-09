@@ -385,6 +385,77 @@ class TestFetchTimeline:
         assert result[1]["item_id"] == "2"
 
 
+class TestTimelinePageSize:
+    """X bills every post a page returns, so later pages ask only for what is still needed."""
+
+    @staticmethod
+    def _pages(twitter_client, pages):
+        calls = []
+
+        def get_timeline(**kw):
+            calls.append(kw)
+            # Like the XDK: a generator that would keep paginating.
+            def gen():
+                yield pages[len(calls) - 1]
+                raise AssertionError("fetch_timeline must not advance the XDK paginator")
+            return gen()
+
+        twitter_client.client.users.get_timeline = MagicMock(side_effect=get_timeline)
+        twitter_client.user_store = FakeUserStore([_make_user("100", "alice", "Alice")])
+        return calls
+
+    @staticmethod
+    def _tweets(ids):
+        return [_make_tweet(i, author_id="100", created_at="2025-01-15T10:00:00+00:00") for i in ids]
+
+    def test_second_page_asks_only_for_the_rest(self, twitter_client):
+        calls = self._pages(twitter_client, [
+            _make_page(data=self._tweets(range(1, 61)), meta={"next_token": "t2"}),
+            _make_page(data=self._tweets(range(61, 101)), meta={"next_token": "t3"}),
+        ])
+
+        out = twitter_client.fetch_timeline(max_results=100)
+
+        assert len(out) == 100
+        assert [c["max_results"] for c in calls] == [100, 40]
+        assert [c["pagination_token"] for c in calls] == [None, "t2"]
+
+    def test_stops_without_next_token(self, twitter_client):
+        calls = self._pages(twitter_client, [_make_page(data=self._tweets([1, 2]), meta={})])
+
+        assert len(twitter_client.fetch_timeline(max_results=100)) == 2
+        assert len(calls) == 1
+
+    def test_dict_meta_next_token(self, twitter_client):
+        calls = self._pages(twitter_client, [
+            SimpleNamespace(data=self._tweets([1]), includes=None, meta={"next_token": "t2"}),
+            SimpleNamespace(data=self._tweets([2]), includes=None, meta={}),
+        ])
+
+        assert len(twitter_client.fetch_timeline(max_results=5)) == 2
+        assert [c["max_results"] for c in calls] == [5, 4]
+
+    def test_retry_repeats_only_the_failed_page(self, twitter_client, monkeypatch):
+        monkeypatch.setattr("src.twitter_client.time.sleep", lambda s: None)
+        twitter_client.user_store = FakeUserStore([_make_user("100", "alice", "Alice")])
+        page1 = _make_page(data=self._tweets([1]), meta={"next_token": "t2"})
+        page2 = _make_page(data=self._tweets([2]), meta={})
+        calls = []
+
+        def get_timeline(**kw):
+            calls.append(kw["pagination_token"])
+            if len(calls) == 2:
+                raise requests.exceptions.ConnectionError("blip")
+            return iter([page1 if kw["pagination_token"] is None else page2])
+
+        twitter_client.client.users.get_timeline = MagicMock(side_effect=get_timeline)
+
+        out = twitter_client.fetch_timeline(max_results=5)
+
+        assert [t["item_id"] for t in out] == ["1", "2"]
+        assert calls == [None, "t2", "t2"]
+
+
 # --- fetch_tweet ---
 
 class TestFetchTweet:

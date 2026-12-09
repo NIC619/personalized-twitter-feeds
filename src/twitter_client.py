@@ -145,6 +145,16 @@ def _display_name(user: dict) -> str:
     return user.get("name") or f"@{user['username']}"
 
 
+def _next_token(page) -> str | None:
+    """``meta.next_token`` of an XDK response page (model or dict), or None."""
+    meta = getattr(page, "meta", None)
+    if isinstance(meta, dict):
+        return meta.get("next_token")
+    if hasattr(meta, "model_dump"):
+        return meta.model_dump().get("next_token")
+    return getattr(meta, "next_token", None)
+
+
 class TwitterClient:
     """X API v2 client using OAuth 1.0a User Context via official XDK."""
 
@@ -222,11 +232,14 @@ class TwitterClient:
         tweet_fields = TWEET_FIELDS
         expansions = TWEET_EXPANSIONS
 
+        # X bills every post a page returns, kept or not, so each page asks
+        # only for the tweets still needed.
         for page in self._fetch_timeline_with_retry(
             max_results=min(100, max_results),
             start_time=self._format_time(start_time),
             tweet_fields=tweet_fields,
             expansions=expansions,
+            page_size=lambda: max(1, min(100, max_results - len(tweets))),
         ):
             if not page.data:
                 break
@@ -257,37 +270,49 @@ class TwitterClient:
         start_time: str,
         tweet_fields: list[str],
         expansions: list[str],
+        page_size=None,
         max_retries: int = 3,
     ):
-        """Fetch timeline pages with exponential backoff retry.
+        """Yield timeline pages, one request per page.
 
-        Yields pages from the XDK auto-pagination generator.
-        Retries the entire generator on transient errors.
+        ``page_size()``, when given, is asked before each request for that
+        page's ``max_results`` (else ``max_results``). Each page is retried
+        with exponential backoff on transient errors; pages already yielded
+        are never requested again.
         """
-        for attempt in range(max_retries):
-            try:
-                yield from self.client.users.get_timeline(
-                    id=self.user_id,
-                    max_results=max_results,
-                    start_time=start_time,
-                    tweet_fields=tweet_fields,
-                            expansions=expansions,
-                )
+        token = None
+        while True:
+            size = page_size() if page_size else max_results
+            page = None
+            for attempt in range(max_retries):
+                try:
+                    # The XDK call paginates on its own; take its first page
+                    # so the next request can ask for a different size.
+                    page = next(iter(self.client.users.get_timeline(
+                        id=self.user_id,
+                        max_results=size,
+                        start_time=start_time,
+                        tweet_fields=tweet_fields,
+                        expansions=expansions,
+                        pagination_token=token,
+                    )), None)
+                    break
+                except TRANSIENT_ERRORS as e:
+                    if attempt < max_retries - 1:
+                        wait_time = 2 ** (attempt + 1)
+                        logger.warning(
+                            "X API error (attempt %d): %s. Retrying in %ds...",
+                            attempt + 1, e, wait_time,
+                        )
+                        time.sleep(wait_time)
+                    else:
+                        raise
+            if page is None:
                 return
-            except (
-                requests.exceptions.HTTPError,
-                requests.exceptions.Timeout,
-                requests.exceptions.ConnectionError,
-            ) as e:
-                if attempt < max_retries - 1:
-                    wait_time = 2 ** (attempt + 1)
-                    logger.warning(
-                        "X API error (attempt %d): %s. Retrying in %ds...",
-                        attempt + 1, e, wait_time,
-                    )
-                    time.sleep(wait_time)
-                else:
-                    raise
+            yield page
+            token = _next_token(page)
+            if not token:
+                return
 
     def _normalize_tweet(
         self, tweet: dict, author: dict, referenced_tweets_map=None, users=None
