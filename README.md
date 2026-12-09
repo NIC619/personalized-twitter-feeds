@@ -167,7 +167,8 @@ python main.py --bot-only
 
 | Command | Description |
 | --- | --- |
-| `/star username` | Toggle starred status for an author. Accepts username, @mention, or profile/tweet URL. |
+| `/star username` | Star an author (a muted author is unmuted first; star again to star). Accepts username, @mention, or profile/tweet URL. |
+| `/unstar username` | Unstar an author. Same inputs as `/star`; several can be separated by spaces. |
 | `/like url` | Upvote a tweet, article or any URL. Accepts tweet URLs, other URLs, or numeric tweet IDs. |
 | `/newsletter url` | Read a newsletter issue published on the web, let Claude extract every linked item, score them, send the ones above the threshold. |
 | `/inbox` | Process forwarded newsletter emails now (also runs after each daily digest). |

@@ -56,6 +56,7 @@ class TelegramCurator(
         feedback_callback: Optional[Callable] = None,
         favorite_author_callback: Optional[Callable] = None,
         mute_author_callback: Optional[Callable] = None,
+        unstar_author_callback: Optional[Callable] = None,
         stats_callback: Optional[Callable] = None,
         list_starred_callback: Optional[Callable] = None,
         like_tweet_callback: Optional[Callable] = None,
@@ -92,6 +93,7 @@ class TelegramCurator(
             feedback_callback: Async callback function(item_id, vote, message_id)
             favorite_author_callback: Async callback function(username) → state string
             mute_author_callback: Async callback function(username) → state string
+            unstar_author_callback: Async callback function(username) → True if the author was starred
             stats_callback: Async callback function() → list of author stat dicts
             list_starred_callback: Async callback function() → list of starred usernames
             like_tweet_callback: Async callback function(item_id) → tweet dict or None
@@ -142,6 +144,7 @@ class TelegramCurator(
         self.feedback_callback = feedback_callback
         self.favorite_author_callback = favorite_author_callback
         self.mute_author_callback = mute_author_callback
+        self.unstar_author_callback = unstar_author_callback
         self.stats_callback = stats_callback
         self.list_starred_callback = list_starred_callback
         self.like_tweet_callback = like_tweet_callback
@@ -211,7 +214,8 @@ class TelegramCurator(
     async def _set_commands_menu(self) -> None:
         """Register bot commands so they appear in Telegram's command menu."""
         commands = [
-            BotCommand("star", "Toggle starred status — /star username"),
+            BotCommand("star", "Star an author (unmutes a muted one) — /star username"),
+            BotCommand("unstar", "Unstar an author — /unstar username"),
             BotCommand("like", "Upvote a tweet or blog post — /like url"),
             BotCommand("newsletter", "Extract and score a newsletter issue — /newsletter url"),
             BotCommand("feed", "RSS subscriptions — /feed add url | list | remove n"),
@@ -305,6 +309,9 @@ class TelegramCurator(
             CommandHandler("starred", self._handle_starred)
         )
         self.application.add_handler(
+            CommandHandler("unstar", self._handle_unstar)
+        )
+        self.application.add_handler(
             CommandHandler("feed", self._handle_feed)
         )
         self.application.add_handler(
@@ -394,7 +401,8 @@ class TelegramCurator(
         await update.message.reply_text(
             "Content Curator Help:\n\n"
             "Commands:\n"
-            "/star username or URL — toggle starred status for an author\n"
+            "/star username or URL — star an author (a muted one is unmuted first)\n"
+            "/unstar username or URL — unstar an author\n"
             "/like URL or tweet ID — upvote a tweet or blog post with a reason\n"
             "/newsletter URL — extract the links in a newsletter issue, score them, send the good ones\n"
             "/feed add URL | list | remove N — RSS/Atom subscriptions polled in the daily run\n"
