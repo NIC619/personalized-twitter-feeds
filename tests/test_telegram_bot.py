@@ -2608,3 +2608,35 @@ class TestBelowThreshold:
     async def test_send_count_only(self, vote_bot):
         await vote_bot.send_below_threshold([], 50, earlier=2)
         vote_bot.application.bot.send_message.assert_awaited_once()
+
+
+class TestUnstar:
+    @staticmethod
+    def _run(bot, args):
+        msg = SimpleNamespace(reply_text=AsyncMock())
+        update = SimpleNamespace(message=msg)
+        asyncio.run(bot._handle_unstar(update, SimpleNamespace(args=args)))
+        return msg.reply_text.await_args.args[0]
+
+    def test_unstars_each_and_says_who_was_not_starred(self):
+        cb = AsyncMock(side_effect=[True, False])
+        bot = TelegramCurator(bot_token="fake:token", chat_id="12345", unstar_author_callback=cb)
+
+        text = self._run(bot, ["https://x.com/DanRobinson/status/1", "@nobody"])
+
+        assert text == "☆ @danrobinson unstarred\n@nobody wasn't starred"
+        assert [c.kwargs["username"] for c in cb.await_args_list] == ["danrobinson", "nobody"]
+
+    def test_error_is_reported_per_author(self):
+        cb = AsyncMock(side_effect=[RuntimeError("db down"), True])
+        bot = TelegramCurator(bot_token="fake:token", chat_id="12345", unstar_author_callback=cb)
+
+        assert self._run(bot, ["a", "b"]) == "❌ @a — error\n☆ @b unstarred"
+
+    def test_usage_without_args(self):
+        cb = AsyncMock()
+        bot = TelegramCurator(bot_token="fake:token", chat_id="12345", unstar_author_callback=cb)
+
+        assert self._run(bot, []).startswith("Usage: /unstar")
+        cb.assert_not_awaited()
+

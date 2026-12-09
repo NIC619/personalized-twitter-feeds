@@ -293,6 +293,10 @@ def init_components(settings, num_tweets=None, hours=None):
     async def on_mute_author(username: str) -> str:
         return await asyncio.to_thread(db.toggle_mute, username)
 
+    # Create unstar callback (starred → default; True if they were starred)
+    async def on_unstar_author(username: str) -> bool:
+        return await asyncio.to_thread(db.remove_favorite_author, username)
+
     # Create stats callback
     async def on_stats() -> list[dict]:
         return await asyncio.to_thread(db.get_author_stats)
@@ -466,6 +470,7 @@ def init_components(settings, num_tweets=None, hours=None):
         feedback_callback=on_feedback,
         favorite_author_callback=on_favorite_author,
         mute_author_callback=on_mute_author,
+        unstar_author_callback=on_unstar_author,
         stats_callback=on_stats,
         list_starred_callback=on_list_starred,
         like_tweet_callback=on_like_tweet,

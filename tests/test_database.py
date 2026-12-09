@@ -217,6 +217,22 @@ class TestToggleFavorite:
         db.save_favorite_author.assert_called_once_with("someuser")
 
 
+class TestRemoveFavoriteAuthor:
+    def _delete(self, db, rows):
+        q = db.client.table.return_value.delete.return_value.eq.return_value
+        q.execute.return_value = MagicMock(data=rows)
+        return db.client.table.return_value.delete.return_value.eq
+
+    def test_reports_removed(self, db):
+        eq = self._delete(db, [{"username": "someuser"}])
+        assert db.remove_favorite_author("@SomeUser") is True
+        eq.assert_called_once_with("username", "someuser")
+
+    def test_reports_not_starred(self, db):
+        self._delete(db, [])
+        assert db.remove_favorite_author("someuser") is False
+
+
 # --- toggle_mute ---
 
 class TestToggleMute:

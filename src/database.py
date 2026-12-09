@@ -798,12 +798,17 @@ class DatabaseClient:
             logger.error(f"Error checking favorite author: {e}")
             return False
 
-    def remove_favorite_author(self, username: str) -> None:
-        """Remove an author from favorites."""
+    def remove_favorite_author(self, username: str) -> bool:
+        """Remove an author from favorites → whether they were starred."""
         username = username.lower().lstrip("@")
         try:
-            self.client.table("favorite_authors").delete().eq("username", username).execute()
-            logger.info(f"Removed favorite author: @{username}")
+            result = (
+                self.client.table("favorite_authors").delete().eq("username", username).execute()
+            )
+            removed = bool(result.data)
+            if removed:
+                logger.info(f"Removed favorite author: @{username}")
+            return removed
         except Exception as e:
             logger.error(f"Error removing favorite author: {e}")
             raise

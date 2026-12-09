@@ -99,7 +99,7 @@ class AdminMixin:
     async def _handle_star(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> int:
-        """Handle /star command to toggle starred status for an author.
+        """Handle /star: muted → default, default → starred (never unstars; see /unstar).
 
         If called with args, processes immediately.
         If called without args, prompts and waits for input.
@@ -139,7 +139,7 @@ class AdminMixin:
         return ConversationHandler.END
 
     async def _star_authors(self, update: Update, args: list[str]) -> None:
-        """Process a list of username/URL args and toggle their starred status."""
+        """Process a list of username/URL args and move each up a tier."""
         results = []
         for arg in args:
             username = self._extract_username(arg)
@@ -229,6 +229,34 @@ class AdminMixin:
             logger.error(f"Error sending thread message for {item_id}: {e}")
             await update.message.reply_text(f"Error sending thread for tweet {item_id}.")
 
+    async def _handle_unstar(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handle /unstar username...: starred → default. Muted authors stay muted."""
+        if not self.unstar_author_callback:
+            await update.message.reply_text("Unstar not available.")
+            return
+        if not context.args:
+            await update.message.reply_text(
+                "Usage: /unstar username (or @mention, profile/tweet URL). "
+                "Several can be separated by spaces."
+            )
+            return
+
+        results = []
+        for arg in context.args:
+            username = self._extract_username(arg)
+            try:
+                if await self.unstar_author_callback(username=username):
+                    results.append(f"☆ @{username} unstarred")
+                else:
+                    results.append(f"@{username} wasn't starred")
+            except Exception as e:
+                logger.error(f"Error unstarring @{username}: {e}")
+                results.append(f"❌ @{username} — error")
+
+        await update.message.reply_text("\n".join(results))
+
     async def _handle_starred(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
@@ -254,7 +282,7 @@ class AdminMixin:
         lines = [f"⭐ <b>Starred Authors</b> ({len(authors)})\n"]
         for author in sorted(authors):
             lines.append(f"  @{author}")
-        lines.append(f"\nUse /star username to add or remove.")
+        lines.append("\nUse /star username to add, /unstar username to remove.")
 
         await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
