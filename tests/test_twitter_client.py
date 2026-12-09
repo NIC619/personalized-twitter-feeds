@@ -420,6 +420,13 @@ class TestTimelinePageSize:
         assert [c["max_results"] for c in calls] == [100, 40]
         assert [c["pagination_token"] for c in calls] == [None, "t2"]
 
+    @pytest.mark.parametrize("cap", [0, -3])
+    def test_no_request_without_a_positive_cap(self, twitter_client, cap):
+        calls = self._pages(twitter_client, [])
+
+        assert twitter_client.fetch_timeline(max_results=cap) == []
+        assert calls == []
+
     def test_stops_without_next_token(self, twitter_client):
         calls = self._pages(twitter_client, [_make_page(data=self._tweets([1, 2]), meta={})])
 

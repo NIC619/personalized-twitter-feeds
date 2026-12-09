@@ -224,6 +224,9 @@ class TwitterClient:
         Returns:
             List of normalized tweet objects
         """
+        if max_results <= 0:
+            # Any request would be billed, and X has no zero-size page.
+            return []
         start_time = datetime.now(timezone.utc) - timedelta(hours=hours)
 
         tweets = []
