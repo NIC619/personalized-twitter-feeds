@@ -272,6 +272,23 @@ class TestExtractUsername:
     def test_uppercase_normalized(self):
         assert TelegramCurator._extract_username("ALICE") == "alice"
 
+    def test_mobile_and_query(self):
+        assert TelegramCurator._extract_username("https://mobile.X.com/Dan_R?s=20") == "dan_r"
+
+    @pytest.mark.parametrize("arg", [
+        "https://x.com/i/status/123",
+        "https://twitter.com/i/web/status/123",
+        "https://x.com/home",
+        "https://x.com/search?q=eth",
+        "https://x.com/",
+        "@",
+        "not-a-handle",
+        "abcdefghijklmnop",  # 16 chars
+        "ünï",
+    ])
+    def test_rejects_non_handles(self, arg):
+        assert TelegramCurator._extract_username(arg) is None
+
 
 # --- _extract_item_id ---
 
@@ -2639,4 +2656,28 @@ class TestUnstar:
 
         assert self._run(bot, []).startswith("Usage: /unstar")
         cb.assert_not_awaited()
+
+    def test_authorless_url_is_reported_and_batch_continues(self):
+        cb = AsyncMock(return_value=True)
+        bot = TelegramCurator(bot_token="fake:token", chat_id="12345", unstar_author_callback=cb)
+
+        text = self._run(bot, ["https://x.com/i/status/123", "bob"])
+
+        assert text.splitlines()[0].startswith("❌ https://x.com/i/status/123 isn't a username")
+        assert text.splitlines()[1] == "☆ @bob unstarred"
+        assert [c.kwargs["username"] for c in cb.await_args_list] == ["bob"]
+
+
+class TestStarRejectsNonHandles:
+    def test_authorless_url_is_not_starred(self):
+        cb = AsyncMock(return_value="favorited")
+        bot = TelegramCurator(bot_token="fake:token", chat_id="12345", favorite_author_callback=cb)
+        msg = SimpleNamespace(reply_text=AsyncMock())
+
+        asyncio.run(bot._star_authors(SimpleNamespace(message=msg), ["https://x.com/i/status/1", "alice"]))
+
+        lines = msg.reply_text.await_args.args[0].splitlines()
+        assert lines[0].startswith("❌ https://x.com/i/status/1 isn't a username")
+        assert lines[1] == "⭐ @alice starred"
+        assert [c.kwargs["username"] for c in cb.await_args_list] == ["alice"]
 

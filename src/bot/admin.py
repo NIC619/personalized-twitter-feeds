@@ -39,6 +39,14 @@ from src.webhook_server import redirect_url
 
 logger = logging.getLogger(__name__)
 
+_HANDLE = re.compile(r"\w{1,15}", re.A)
+# First path segments of X URLs that are pages, not profiles.
+_NOT_HANDLES = frozenset({
+    "i", "home", "explore", "search", "notifications", "messages", "settings",
+    "intent", "share", "compose", "hashtag", "login", "logout", "signup", "tos", "privacy",
+})
+NOT_A_HANDLE = "isn't a username or an author's profile/tweet URL"
+
 
 class AdminMixin:
     async def _handle_stats(
@@ -74,7 +82,7 @@ class AdminMixin:
         await update.message.reply_text(message, parse_mode="HTML")
 
     @staticmethod
-    def _extract_username(arg: str) -> str:
+    def _extract_username(arg: str) -> Optional[str]:
         """Extract a Twitter username from a URL, @mention, or plain username.
 
         Supports:
@@ -84,17 +92,22 @@ class AdminMixin:
             - username
 
         Returns:
-            Lowercase username string
+            Lowercase username, or None when ``arg`` names no author: not
+            1-15 letters, digits or underscores, or an X URL whose first path
+            segment is not a handle (``/i/status/...``, ``/home``, ...).
         """
-        # Match twitter.com or x.com URLs
         match = re.match(
-            r"https?://(?:www\.)?(?:twitter|x)\.com/([A-Za-z0-9_]+)",
+            r"https?://(?:www\.|mobile\.)?(?:twitter|x)\.com/([^/?#]*)",
             arg,
+            re.I,
         )
         if match:
-            return match.group(1).lower()
-        # Plain username or @mention
-        return arg.lower().lstrip("@")
+            name = match.group(1).lower()
+            if name in _NOT_HANDLES:
+                return None
+        else:
+            name = arg.lower().lstrip("@")
+        return name if _HANDLE.fullmatch(name) else None
 
     async def _handle_star(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -143,6 +156,9 @@ class AdminMixin:
         results = []
         for arg in args:
             username = self._extract_username(arg)
+            if not username:
+                results.append(f"❌ {arg} {NOT_A_HANDLE}")
+                continue
             try:
                 state = await self.favorite_author_callback(username=username)
                 if state == "favorited":
@@ -246,6 +262,9 @@ class AdminMixin:
         results = []
         for arg in context.args:
             username = self._extract_username(arg)
+            if not username:
+                results.append(f"❌ {arg} {NOT_A_HANDLE}")
+                continue
             try:
                 if await self.unstar_author_callback(username=username):
                     results.append(f"☆ @{username} unstarred")
