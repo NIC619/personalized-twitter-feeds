@@ -40,10 +40,20 @@ from src.webhook_server import redirect_url
 logger = logging.getLogger(__name__)
 
 _HANDLE = re.compile(r"\w{1,15}", re.A)
-# First path segments of X URLs that are pages, not profiles.
+# A profile or tweet URL: /{handle}, /{handle}/status/{id} (optionally
+# /photo/N or /video/N), then an optional slash, query or fragment.
+_AUTHOR_URL = re.compile(
+    r"https?://(?:www\.|mobile\.)?(?:twitter|x)\.com/(\w{1,15})"
+    r"(?:/status/\d+(?:/(?:photo|video)/\d+)?)?/?(?:[?#].*)?",
+    re.I | re.A,
+)
+_ANY_X_URL = re.compile(r"https?://(?:www\.|mobile\.)?(?:twitter|x)\.com(?:[/?#]|$)", re.I)
+# Top-level X pages that have the shape of a profile URL.
 _NOT_HANDLES = frozenset({
     "i", "home", "explore", "search", "notifications", "messages", "settings",
     "intent", "share", "compose", "hashtag", "login", "logout", "signup", "tos", "privacy",
+    "jobs", "premium", "communities", "lists", "bookmarks", "topics", "account", "about",
+    "download", "verified", "grok", "spaces",
 })
 NOT_A_HANDLE = "isn't a username or an author's profile/tweet URL"
 
@@ -92,22 +102,22 @@ class AdminMixin:
             - username
 
         Returns:
-            Lowercase username, or None when ``arg`` names no author: not
-            1-15 letters, digits or underscores, or an X URL whose first path
-            segment is not a handle (``/i/status/...``, ``/home``, ...).
+            Lowercase username, or None when ``arg`` names no author: an X
+            URL that is not exactly a profile or tweet URL (``/i/status/...``,
+            ``/home``, ``/alice/status/nope``, ...), or a name that is not
+            1-15 ASCII letters, digits or underscores. Validated before
+            lowercasing, so no non-ASCII character can fold into a handle.
         """
-        match = re.match(
-            r"https?://(?:www\.|mobile\.)?(?:twitter|x)\.com/([^/?#]*)",
-            arg,
-            re.I,
-        )
+        match = _AUTHOR_URL.fullmatch(arg)
         if match:
-            name = match.group(1).lower()
-            if name in _NOT_HANDLES:
+            name = match.group(1)
+            if name.lower() in _NOT_HANDLES:
                 return None
+        elif _ANY_X_URL.match(arg):
+            return None
         else:
-            name = arg.lower().lstrip("@")
-        return name if _HANDLE.fullmatch(name) else None
+            name = arg.lstrip("@")
+        return name.lower() if _HANDLE.fullmatch(name) else None
 
     async def _handle_star(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE

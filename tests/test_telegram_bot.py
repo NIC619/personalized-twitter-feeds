@@ -272,6 +272,15 @@ class TestExtractUsername:
     def test_uppercase_normalized(self):
         assert TelegramCurator._extract_username("ALICE") == "alice"
 
+    @pytest.mark.parametrize("arg", [
+        "https://x.com/alice/",
+        "https://x.com/Alice/status/123/photo/1",
+        "https://twitter.com/alice/status/123?s=20#m",
+        "HTTPS://X.COM/alice",
+    ])
+    def test_profile_and_tweet_url_shapes(self, arg):
+        assert TelegramCurator._extract_username(arg) == "alice"
+
     def test_mobile_and_query(self):
         assert TelegramCurator._extract_username("https://mobile.X.com/Dan_R?s=20") == "dan_r"
 
@@ -285,6 +294,12 @@ class TestExtractUsername:
         "not-a-handle",
         "abcdefghijklmnop",  # 16 chars
         "ünï",
+        "\u212aate",  # Kelvin sign lowercases to "k"
+        "https://x.com/alice/status/nope",
+        "https://x.com/alice/likes",
+        "https://x.com/jobs",
+        "https://x.com/Premium/",
+        "https://x.com",
     ])
     def test_rejects_non_handles(self, arg):
         assert TelegramCurator._extract_username(arg) is None
