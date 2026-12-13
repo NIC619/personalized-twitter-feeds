@@ -32,6 +32,7 @@ DOWN_LABEL = "👎"
 SKIP_LABEL = "😐"
 QUOTED_LABEL = "💬 Vote quoted tweet"
 PARENT_LABEL = "↩️ Vote parent tweet"
+ALREADY_HERE = "👆 Already here. Tap the quoted message above to jump to it."
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,20 @@ def quoted_item_id(item: dict) -> Optional[str]:
     return None
 
 
+def link_position_label(kind: str, target: int, own: int) -> str:
+    """Button text for a quoted / parent tweet that is itself item number
+    ``target`` of the digest, seen from item number ``own``. ``kind`` is
+    "quoted" or "parent"."""
+    name = "💬 Quoted" if kind == "quoted" else "↩️ Parent"
+    return f"{name} tweet is #{target} {'above' if target < own else 'below'}"
+
+
+def link_label_key(text: str) -> str:
+    """Which :func:`vote_buttons` argument a ``qt:`` button's text belongs to
+    (both rows can carry the same callback, so only the text tells)."""
+    return "quoted_label" if text.startswith("💬") else "parent_label"
+
+
 def vote_buttons(
     item_id: str,
     username: Optional[str],
@@ -104,10 +119,14 @@ def vote_buttons(
     mute_label: str = "🔇 Mute",
     quoted_id: Optional[str] = None,
     parent_id: Optional[str] = None,
+    quoted_label: Optional[str] = None,
+    parent_label: Optional[str] = None,
 ) -> InlineKeyboardMarkup:
     """Default keyboard under a sent item: 🔥 👍 👎 😐 + author controls,
     plus rows to pull up the quoted tweet / the tweet it replies to for
-    their own votes when there are any (both use the ``qt:`` callback)."""
+    their own votes when there are any (both use the ``qt:`` callback).
+    ``quoted_label`` / ``parent_label`` replace the default text, to say
+    where in the digest that tweet is."""
     rows = [[
         InlineKeyboardButton(STRONG_LABEL, callback_data=f"vote:{item_id}:up:2"),
         InlineKeyboardButton(UP_LABEL, callback_data=f"vote:{item_id}:up:1"),
@@ -120,9 +139,9 @@ def vote_buttons(
             InlineKeyboardButton(mute_label, callback_data=f"mute:{username}:{item_id}"),
         ])
     if quoted_id:
-        rows.append([InlineKeyboardButton(QUOTED_LABEL, callback_data=f"qt:{quoted_id}")])
+        rows.append([InlineKeyboardButton(quoted_label or QUOTED_LABEL, callback_data=f"qt:{quoted_id}")])
     if parent_id:
-        rows.append([InlineKeyboardButton(PARENT_LABEL, callback_data=f"qt:{parent_id}")])
+        rows.append([InlineKeyboardButton(parent_label or PARENT_LABEL, callback_data=f"qt:{parent_id}")])
     return InlineKeyboardMarkup(rows)
 
 

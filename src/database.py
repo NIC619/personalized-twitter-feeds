@@ -208,16 +208,19 @@ class DatabaseClient:
             scored.update(row["item_id"] for row in result.data or [])
         return scored
 
-    def mark_item_sent(self, item_id: str, telegram_message_id: int, chat_id: int) -> None:
-        """Mark an item as sent to Telegram, as this message of this chat."""
+    def mark_item_sent(
+        self, item_id: str, telegram_message_id: int, chat_id: int, replacement: bool = False,
+    ) -> None:
+        """Mark an item as sent to Telegram, as this message of this chat.
+
+        ``replacement``: the message stands in for an earlier one, so the
+        original delivery time stays (it places the item in its digest run,
+        which "rest are meh" goes by)."""
+        values = {"telegram_message_id": telegram_message_id, "telegram_chat_id": chat_id}
+        if not replacement:
+            values["sent_to_telegram"] = _now()
         try:
-            self.client.table("items").update(
-                {
-                    "sent_to_telegram": _now(),
-                    "telegram_message_id": telegram_message_id,
-                    "telegram_chat_id": chat_id,
-                }
-            ).eq("item_id", item_id).execute()
+            self.client.table("items").update(values).eq("item_id", item_id).execute()
             logger.info(f"Marked item {item_id} as sent")
         except Exception as e:
             logger.error(f"Error marking item as sent: {e}")
@@ -300,9 +303,14 @@ class DatabaseClient:
             raise
 
     def _latest_vote_id(self, item_id: str) -> Optional[int]:
+        latest = self.latest_vote(item_id)
+        return latest["id"] if latest else None
+
+    def latest_vote(self, item_id: str) -> Optional[dict]:
+        """The vote row that counts for an item, or None."""
         sig = (
             self.client.table("signals")
-            .select("id")
+            .select("id,value,strength,source,telegram_message_id")
             .eq("item_id", item_id)
             .eq("kind", "vote")
             .order("created_at", desc=True)
@@ -310,7 +318,7 @@ class DatabaseClient:
             .limit(1)
             .execute()
         )
-        return sig.data[0]["id"] if sig.data else None
+        return sig.data[0] if sig.data else None
 
     def update_latest_vote_reason(
         self,
@@ -410,16 +418,38 @@ class DatabaseClient:
             logger.error(f"Error updating vote reason: {e}")
             raise
 
-    def delete_latest_vote(self, item_id: str) -> None:
-        """Remove the most recent vote on an item (reaction retracted)."""
-        try:
-            vote_id = self._latest_vote_id(item_id)
-            if vote_id is not None:
-                self.client.table("signals").delete().eq("id", vote_id).execute()
-                logger.info(f"Deleted latest vote for item {item_id}")
-        except Exception as e:
-            logger.error(f"Error deleting vote: {e}")
-            raise
+    def _delete_reaction_votes(
+        self, item_id: str, message_id: int, before_id: Optional[int] = None,
+    ) -> int:
+        """Delete the votes emoji reactions on this message cast, and only
+        those: button votes and reactions on other messages stay. With
+        ``before_id``, only rows older than that one. Returns the count."""
+        query = (
+            self.client.table("signals").delete()
+            .eq("item_id", item_id)
+            .eq("kind", "vote")
+            .eq("source", "reaction")
+            .eq("telegram_message_id", message_id)
+        )
+        if before_id is not None:
+            query = query.lt("id", before_id)
+        return len(query.execute().data or [])
+
+    def delete_replaced_reaction(self, item_id: str, message_id: int, new_id: int) -> None:
+        """The reaction on this message changed and its new vote was saved as
+        ``new_id``: drop what it expressed before."""
+        self._delete_reaction_votes(item_id, message_id, before_id=new_id)
+
+    def retract_reaction(self, item_id: str, message_id: int) -> dict:
+        """Remove the vote the reaction on this message cast. Errors
+        propagate: a failed delete is not "taken back".
+
+        Returns:
+            {"removed": rows deleted, "latest": the vote row that counts now, or None}
+        """
+        removed = self._delete_reaction_votes(item_id, message_id)
+        logger.info(f"Reaction retracted for item {item_id}: {removed} vote(s) deleted")
+        return {"removed": removed, "latest": self.latest_vote(item_id)}
 
     def get_recent_reasons(self, item_ids: list[str], limit: int = 20) -> list[dict]:
         """Confirmed reasons on the given items (for proposing new reasons)."""
@@ -629,7 +659,7 @@ class DatabaseClient:
         return out
 
     def get_author_stats(self) -> list[dict]:
-        """Aggregate author performance from votes.
+        """Aggregate author performance from votes (the latest one per item).
 
         Returns:
             List of author stat dicts sorted by weighted score desc, each with:
@@ -651,8 +681,11 @@ class DatabaseClient:
         favorites = set(self.get_favorite_authors())
         muted = set(self.get_muted_authors())
 
+        # Oldest first, so later rows overwrite: a changed vote counts once
+        latest = {row.get("item_id") or row.get("id"): row for row in rows}
+
         authors: dict[str, dict] = {}
-        for row in rows:
+        for row in latest.values():
             item = row.get("items")
             if not item or not item.get("author_username"):
                 logger.warning(f"Orphaned vote (no item/author): signal id={row.get('id')}")

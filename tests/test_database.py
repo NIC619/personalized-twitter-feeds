@@ -281,6 +281,15 @@ class TestGetAuthorStats:
         assert s["weighted_score"] == pytest.approx(0.5)
         assert s["avg_filter_score"] == 80.0
 
+    def test_changed_vote_counts_once(self, db):
+        item = {"author_username": "alice", "is_retweet": False, "filter_score": 80}
+        self._setup(db, [  # oldest first
+            {"id": 1, "item_id": "A", "value": "down", "items": item},
+            {"id": 2, "item_id": "A", "value": "up", "items": item},
+        ])
+        s = db.get_author_stats()[0]
+        assert (s["up"], s["down"], s["total_votes"]) == (1, 0, 1)
+
     def test_retweet_half_weight(self, db):
         rows = [{"id": 1, "value": "up", "items": {"author_username": "bob", "is_retweet": True, "filter_score": 70}}]
         self._setup(db, rows)
@@ -529,6 +538,31 @@ class TestItemMessageChat:
         db.mark_item_sent("42", 1654, 999)
         row = db.client.table.return_value.update.call_args[0][0]
         assert (row["telegram_message_id"], row["telegram_chat_id"]) == (1654, 999)
+
+    def test_replacement_keeps_delivery_time(self, db):
+        db.mark_item_sent("42", 1655, 999, replacement=True)
+        assert db.client.table.return_value.update.call_args[0][0] == {
+            "telegram_message_id": 1655, "telegram_chat_id": 999,
+        }
+
+    def test_retract_reaction_deletes_only_that_reactions_vote(self, db):
+        q = db.client.table.return_value.delete.return_value
+        q.eq.return_value = q
+        q.execute.return_value = MagicMock(data=[{"id": 1}])
+        latest = {"id": 2, "value": "up"}
+        with patch.object(db, "latest_vote", return_value=latest):
+            assert db.retract_reaction("42", 7) == {"removed": 1, "latest": latest}
+        assert [c.args for c in q.eq.call_args_list] == [
+            ("item_id", "42"), ("kind", "vote"), ("source", "reaction"), ("telegram_message_id", 7),
+        ]
+
+    def test_replaced_reaction_spares_the_new_row(self, db):
+        q = db.client.table.return_value.delete.return_value
+        q.eq.return_value = q.lt.return_value = q
+        q.execute.return_value = MagicMock(data=[])
+        db.delete_replaced_reaction("42", 7, new_id=9)
+        assert ("source", "reaction") in [c.args for c in q.eq.call_args_list]
+        q.lt.assert_called_once_with("id", 9)
 
     def test_lookup_is_scoped_to_chat(self, db):
         by_id = db.client.table.return_value.select.return_value.eq

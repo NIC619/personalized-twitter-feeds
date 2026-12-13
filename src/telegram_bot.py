@@ -24,7 +24,7 @@ from telegram.ext import (
 )
 
 from src.content import parent_item_id
-from src.feedback_flow import Vote, quoted_item_id
+from src.feedback_flow import Vote, link_position_label, quoted_item_id
 from src.webhook_server import WEBHOOK_PATH, make_app, webhook_secret
 from src.bot.admin import AdminMixin
 from src.bot.capture import CaptureMixin
@@ -42,6 +42,14 @@ from src.bot.formatting import FormattingMixin
 
 
 logger = logging.getLogger(__name__)
+
+
+class DigestRun:
+    """What one digest has yet to send, and the messages it already posted."""
+
+    def __init__(self, positions: dict[str, int]):
+        self.pending = positions  # item_id → position
+        self.messages: set[int] = set()
 
 
 class TelegramCurator(
@@ -75,6 +83,7 @@ class TelegramCurator(
         reason_callback: Optional[Callable] = None,
         reason_confirm_callback: Optional[Callable] = None,
         retract_vote_callback: Optional[Callable] = None,
+        latest_vote_callback: Optional[Callable] = None,
         note_callback: Optional[Callable] = None,
         open_callback: Optional[Callable] = None,
         lookup_message_callback: Optional[Callable] = None,
@@ -90,7 +99,9 @@ class TelegramCurator(
         Args:
             bot_token: Telegram bot token from BotFather
             chat_id: Target chat ID to send messages to
-            feedback_callback: Async callback function(item_id, vote, message_id)
+            feedback_callback: Async callback function(item_id, vote, message_id);
+                replace=True also deletes what the reaction on that message expressed
+                before, once this vote is saved
             favorite_author_callback: Async callback function(username) → state string
             mute_author_callback: Async callback function(username) → state string
             unstar_author_callback: Async callback function(username) → True if the author was starred
@@ -115,14 +126,19 @@ class TelegramCurator(
                 vote=None, strength=None, message_id=None) → bool. signal_id names
                 the exact vote row; otherwise the latest vote must match the rest.
                 True if that vote got the reason
-            retract_vote_callback: Async function(item_id) → None (reaction removed)
+            retract_vote_callback: Async function(item_id, message_id) → {"removed": n,
+                "latest": vote row or None}; takes back the vote a reaction on that
+                message cast, and says which vote counts now
+            latest_vote_callback: Async function(item_id) → the saved vote row that
+                counts, or None
             note_callback: Async function(item_id, text, telegram_message_id) → None
             open_callback: Async function(item_id) → destination URL or None; records the open
             lookup_message_callback: Async function(telegram_message_id) → item dict or None
             meh_callback: Async function(since, until) → int; marks every unvoted,
                 unopened item sent in that window as skipped ("rest are meh")
-            mark_sent_callback: Async function(item_id, telegram_message_id) → None; persists
-                the message id for items sent outside the daily digest
+            mark_sent_callback: Async function(item_id, telegram_message_id, replacement=False)
+                → None; persists the message id for items sent outside the daily digest.
+                replacement: stands in for an earlier message, keep its delivery time
             link_prompt_callback: Async function(signal_id, prompt_message_id) → None;
                 records which vote row a reason prompt belongs to
             prompt_vote_callback: Async function(prompt_message_id) → {id, item_id, ...}
@@ -163,6 +179,7 @@ class TelegramCurator(
         self.reason_callback = reason_callback
         self.reason_confirm_callback = reason_confirm_callback
         self.retract_vote_callback = retract_vote_callback
+        self.latest_vote_callback = latest_vote_callback
         self.note_callback = note_callback
         self.open_callback = open_callback
         self.lookup_message_callback = lookup_message_callback
@@ -193,6 +210,11 @@ class TelegramCurator(
         self._quoted_items: dict[str, str] = {}  # item_id → id of the tweet it quotes
         self._parent_items: dict[str, str] = {}  # item_id → id of the tweet it replies to
         self._links_known: set[str] = set()  # item_ids whose quoted/parent links were recorded
+        self._link_labels: dict[int, dict[str, str]] = {}  # message_id → quoted_label / parent_label naming a digest position
+        self._digest_runs: list[DigestRun] = []  # digests being sent right now
+        self._pointer_messages: dict[int, int] = {}  # "already here" reply → the item message it points at
+        self._saved_votes: dict[str, tuple[Vote, tuple]] = {}  # item_id → last vote known saved, and its origin
+        self._vote_origins: dict[str, tuple[str, int]] = {}  # item_id → (source, message_id) of its latest vote
         self._rejected_chats: set[str] = set()  # foreign chats already logged once
         logger.info("Telegram bot initialized")
 
@@ -436,6 +458,7 @@ class TelegramCurator(
         tweet: dict,
         position: Optional[tuple[int, int]] = None,
         hide_parent: bool = False,
+        link_labels: Optional[dict] = None,
     ) -> Optional[int]:
         """Send a formatted tweet message with feedback buttons.
 
@@ -449,6 +472,10 @@ class TelegramCurator(
                 - metrics: Dict with likes, retweets, replies
                 - filter_score: Claude's score
                 - filter_reason: Reason for score
+            position: (index, total) in the digest
+            hide_parent: Leave out the quoted parent (it is in the same group)
+            link_labels: ``quoted_label`` / ``parent_label`` button texts, for
+                tweets that are in the same digest
 
         Returns:
             Telegram message ID or None if failed
@@ -468,7 +495,7 @@ class TelegramCurator(
         quoted_id, parent_id = self._remember_links(tweet)
         keyboard = self._make_tweet_buttons(
             tweet["item_id"], tweet["author_username"],
-            quoted_id=quoted_id, parent_id=parent_id,
+            quoted_id=quoted_id, parent_id=parent_id, **(link_labels or {}),
         )
 
         try:
@@ -480,6 +507,8 @@ class TelegramCurator(
                 disable_web_page_preview=True,
             )
             self._message_items[sent_message.message_id] = tweet["item_id"]
+            if link_labels:
+                self._link_labels[sent_message.message_id] = link_labels
             logger.info(f"Sent tweet {tweet['item_id']} to Telegram")
             return sent_message.message_id
         except Exception as e:
@@ -518,34 +547,63 @@ class TelegramCurator(
 
         results: list[tuple[dict, Optional[int]]] = []
         flat_index = 0
+        flat = [t for group in tweet_groups for t in group]
+        positions = {t["item_id"]: i for i, t in enumerate(flat, 1)}
+        run = DigestRun(dict(positions))
+        self._digest_runs.append(run)
 
-        for group in tweet_groups:
-            # Thread / conversation header for multi-tweet groups
-            if len(group) > 1:
-                await self._send_header(self._group_header(group))
-                await asyncio.sleep(delay_seconds)
-
-            group_ids = {t["item_id"] for t in group}
-            for tweet in group:
-                flat_index += 1
-                message_id = await self._send_item(
-                    tweet, position=(flat_index, total_tweets),
-                    hide_parent=parent_item_id(tweet) in group_ids,
-                )
-                results.append((tweet, message_id))
-                if message_id and on_sent:
-                    try:
-                        await on_sent(tweet, message_id)
-                    except Exception as e:
-                        logger.warning(f"Recording delivery of {tweet['item_id']} failed: {e}")
-
-                # Rate limit between tweets
-                if flat_index < total_tweets:
+        try:
+            for group in tweet_groups:
+                # Thread / conversation header for multi-tweet groups
+                if len(group) > 1:
+                    await self._send_header(self._group_header(group))
                     await asyncio.sleep(delay_seconds)
+
+                group_ids = {t["item_id"] for t in group}
+                for tweet in group:
+                    flat_index += 1
+                    message_id = await self._send_item(
+                        tweet, position=(flat_index, total_tweets),
+                        hide_parent=parent_item_id(tweet) in group_ids,
+                        link_labels=self._digest_link_labels(tweet, flat_index, positions),
+                    )
+                    run.pending.pop(tweet["item_id"], None)
+                    if message_id:
+                        run.messages.add(message_id)
+                    else:
+                        # Not in the chat: later items must not point at it
+                        positions.pop(tweet["item_id"], None)
+                    results.append((tweet, message_id))
+                    if message_id and on_sent:
+                        try:
+                            await on_sent(tweet, message_id)
+                        except Exception as e:
+                            logger.warning(f"Recording delivery of {tweet['item_id']} failed: {e}")
+
+                    # Rate limit between tweets
+                    if flat_index < total_tweets:
+                        await asyncio.sleep(delay_seconds)
+        finally:
+            self._digest_runs.remove(run)
 
         sent_count = sum(1 for _, mid in results if mid)
         logger.info(f"Sent {sent_count} tweets in daily digest")
         return results
+
+    @staticmethod
+    def _digest_link_labels(
+        tweet: dict, own: int, positions: dict[str, int],
+    ) -> dict[str, str]:
+        """Button texts for the quoted / parent tweets of ``tweet`` (item
+        number ``own``) that are in the same digest; {} when none is."""
+        labels = {}
+        for kind, linked_id in (
+            ("quoted", quoted_item_id(tweet)), ("parent", parent_item_id(tweet)),
+        ):
+            target = positions.get(linked_id) if linked_id else None
+            if target and target != own:
+                labels[f"{kind}_label"] = link_position_label(kind, target, own)
+        return labels
 
     async def _send_header(self, text: str) -> None:
         try:

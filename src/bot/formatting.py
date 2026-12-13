@@ -220,6 +220,8 @@ class FormattingMixin:
         mute_label: str = "🔇 Mute",
         quoted_id: Optional[str] = None,
         parent_id: Optional[str] = None,
+        quoted_label: Optional[str] = None,
+        parent_label: Optional[str] = None,
     ) -> InlineKeyboardMarkup:
         """Vote row (🔥 👍 👎 😐) plus author controls when a username is known,
         plus "vote the quoted tweet" / "vote the parent tweet" rows when
@@ -227,6 +229,7 @@ class FormattingMixin:
         return vote_buttons(
             item_id, username, fav_label=fav_label, mute_label=mute_label,
             quoted_id=quoted_id, parent_id=parent_id,
+            quoted_label=quoted_label, parent_label=parent_label,
         )
 
     def _link(self, item: dict) -> str:

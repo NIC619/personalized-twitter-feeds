@@ -2,9 +2,10 @@
 
 import asyncio
 import pytest
+import telegram.error
 
 from src.bot.feedback import PromptMeta
-from src.telegram_bot import TelegramCurator
+from src.telegram_bot import DigestRun, TelegramCurator
 
 
 @pytest.fixture
@@ -389,7 +390,7 @@ def vote_bot():
         feedback_callback=AsyncMock(),
         reason_callback=AsyncMock(return_value="deep dive on preconfs"),
         reason_confirm_callback=AsyncMock(return_value=True),
-        retract_vote_callback=AsyncMock(),
+        retract_vote_callback=AsyncMock(return_value={"removed": 1, "latest": None}),
         note_callback=AsyncMock(),
         lookup_message_callback=AsyncMock(return_value=None),
     )
@@ -1069,6 +1070,31 @@ class TestMeh:
         vote_bot.meh_callback.assert_not_awaited()
 
 
+class TestVoteOnTwoCards:
+    @pytest.mark.asyncio
+    async def test_second_card_takes_the_undo_from_the_first(self, vote_bot):
+        first, _ = _query("vote:42:up:1", message_id=100)
+        await vote_bot._handle_feedback(first, MagicMock())
+        second, _ = _query("vote:42:down:1", message_id=200)
+        await vote_bot._handle_feedback(second, MagicMock())
+        edit = vote_bot.application.bot.edit_message_reply_markup.call_args[1]
+        assert edit["message_id"] == 100
+        assert edit["reply_markup"].inline_keyboard[0][0].callback_data == "vote:42:up:2"
+
+        # A tap that was already on its way must not touch the second card's vote
+        stale, query = _query("undo:42", message_id=100)
+        await vote_bot._handle_feedback(stale, MagicMock())
+        assert vote_bot._pending_feedback["42"]["message_id"] == 200
+        assert vote_bot._item_votes["42"] == Vote("down", 1)
+        rows = query.edit_message_reply_markup.call_args[1]["reply_markup"].inline_keyboard
+        assert rows[0][0].callback_data == "vote:42:up:2"
+
+        undo, _ = _query("undo:42", message_id=200)
+        await vote_bot._handle_feedback(undo, MagicMock())
+        assert "42" not in vote_bot._pending_feedback
+        await _settle(vote_bot)
+
+
 class TestReactions:
     def _reaction_update(self, message_id, new, old, chat_id=12345):
         mr = SimpleNamespace(
@@ -1097,21 +1123,23 @@ class TestReactions:
     async def test_reaction_removal_retracts(self, vote_bot):
         vote_bot._message_items[100] = "42"
         vote_bot._item_votes["42"] = Vote("up", 1)
+        vote_bot._vote_origins["42"] = ("reaction", 100)
 
         await vote_bot._handle_reaction(self._reaction_update(100, [], ["👍"]), MagicMock())
 
-        vote_bot.retract_vote_callback.assert_awaited_once_with("42")
+        vote_bot.retract_vote_callback.assert_awaited_once_with("42", 100)
         assert "42" not in vote_bot._item_votes
         vote_bot.feedback_callback.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_reaction_change_retracts_then_votes(self, vote_bot):
+    async def test_reaction_change_replaces_vote(self, vote_bot):
         vote_bot._message_items[100] = "42"
         vote_bot._item_votes["42"] = Vote("up", 1)
 
         await vote_bot._handle_reaction(self._reaction_update(100, ["👎"], ["👍"]), MagicMock())
 
-        vote_bot.retract_vote_callback.assert_awaited_once_with("42")
+        vote_bot.retract_vote_callback.assert_not_awaited()
+        assert vote_bot.feedback_callback.call_args[1]["replace"] is True  # old row goes once this is saved
         assert vote_bot.feedback_callback.call_args[1]["vote"] == "down"
 
     @pytest.mark.asyncio
@@ -1122,8 +1150,119 @@ class TestReactions:
 
         await vote_bot._handle_reaction(self._reaction_update(100, ["👎"], ["👍"]), MagicMock())
 
-        vote_bot.retract_vote_callback.assert_awaited_once_with("42")
+        vote_bot.retract_vote_callback.assert_not_awaited()
+        assert vote_bot.feedback_callback.call_args[1]["replace"] is True  # old row goes once this is saved
         assert vote_bot.feedback_callback.call_args[1]["vote"] == "down"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pending", [True, False])
+    async def test_removing_matching_reaction_keeps_button_vote(self, vote_bot, pending):
+        """👍 button, same 👍 reaction (no new vote), reaction removed."""
+        vote_bot.retract_vote_callback.return_value = {"removed": 0, "latest": None}
+        grace, _, release = _gate_vote_flow(vote_bot, 7)
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        if not pending:
+            task = vote_bot._pending_feedback["42"]["task"]
+            grace.set(); release.set()
+            await task
+        await vote_bot._handle_reaction(self._reaction_update(100, ["👍"], []), MagicMock())
+        await vote_bot._handle_reaction(self._reaction_update(100, [], ["👍"]), MagicMock())
+        assert vote_bot._item_votes["42"] == Vote("up", 1)
+        assert ("42" in vote_bot._pending_feedback) is pending
+        grace.set(); release.set()
+        await _settle(vote_bot)
+
+    @pytest.mark.asyncio
+    async def test_unrelated_emoji_next_to_a_vote_changes_nothing(self, vote_bot):
+        vote_bot._message_items[100] = "42"
+        vote_bot._item_votes["42"] = Vote("down", 1)  # cast on another message since
+        await vote_bot._handle_reaction(self._reaction_update(100, ["👍", "🤡"], ["👍"]), MagicMock())
+        vote_bot.feedback_callback.assert_not_awaited()
+        vote_bot.retract_vote_callback.assert_not_awaited()
+        assert vote_bot._item_votes["42"] == Vote("down", 1)
+
+    @pytest.mark.asyncio
+    async def test_failed_change_goes_back_to_the_saved_vote(self, vote_bot):
+        vote_bot._message_items[100] = "42"
+        await vote_bot._handle_reaction(self._reaction_update(100, ["👍"], []), MagicMock())
+        await _settle(vote_bot)
+        vote_bot.feedback_callback.side_effect = RuntimeError("db down")
+        await vote_bot._handle_reaction(self._reaction_update(100, ["👎"], ["👍"]), MagicMock())
+        assert vote_bot._item_votes["42"] == Vote("up", 1)
+        keyboard = vote_bot.application.bot.edit_message_reply_markup.call_args[1]["reply_markup"]
+        assert keyboard.inline_keyboard[0][0].text == "👍"
+        assert "What counts now: 👍" in vote_bot.application.bot.send_message.call_args[1]["text"]
+
+    @pytest.mark.asyncio
+    async def test_failed_change_after_restart_trusts_the_database(self, vote_bot):
+        """old_reaction shows 👍, but no vote of it was ever saved."""
+        vote_bot._message_items[100] = "42"
+        vote_bot.latest_vote_callback = AsyncMock(return_value=None)
+        vote_bot.feedback_callback.side_effect = RuntimeError("db down")
+        await vote_bot._handle_reaction(self._reaction_update(100, ["👎"], ["👍"]), MagicMock())
+        assert "42" not in vote_bot._item_votes
+        assert "What counts now" not in vote_bot.application.bot.send_message.call_args[1]["text"]
+
+    @pytest.mark.asyncio
+    async def test_failed_reaction_over_pending_button_shows_older_saved_vote(self, vote_bot):
+        vote_bot._message_items[200] = "42"
+        vote_bot.latest_vote_callback = AsyncMock(return_value={
+            "id": 1, "value": "up", "strength": 2, "source": "button", "telegram_message_id": 90,
+        })
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        vote_bot.feedback_callback.side_effect = RuntimeError("db down")
+        await vote_bot._handle_reaction(self._reaction_update(200, ["👎"], []), MagicMock())
+        await _settle(vote_bot)
+        assert vote_bot._item_votes["42"] == Vote("up", 2)
+        assert vote_bot._vote_origins["42"] == ("button", 90)
+        assert "What counts now: 🔥" in vote_bot.application.bot.send_message.call_args[1]["text"]
+
+    @pytest.mark.asyncio
+    async def test_first_reaction_replaces_nothing(self, vote_bot):
+        """A pending button vote is cancelled, but no saved row is the reaction's to delete."""
+        vote_bot._message_items[200] = "42"
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        await vote_bot._handle_reaction(self._reaction_update(200, ["👎"], []), MagicMock())
+        await _settle(vote_bot)
+        assert "replace" not in vote_bot.feedback_callback.call_args[1]
+
+    @pytest.mark.asyncio
+    async def test_changed_reaction_is_saved_even_if_it_matches_the_current_vote(self, vote_bot):
+        vote_bot._message_items[100] = "42"
+        vote_bot._item_votes["42"] = Vote("down", 1)  # cast on another card
+        await vote_bot._handle_reaction(self._reaction_update(100, ["👎"], ["👍"]), MagicMock())
+        assert vote_bot.feedback_callback.call_args[1]["replace"] is True
+
+    @pytest.mark.asyncio
+    async def test_failed_retraction_keeps_vote_and_reports(self, vote_bot):
+        vote_bot._message_items[100] = "42"
+        vote_bot._item_votes["42"] = Vote("up", 1)
+        vote_bot._vote_origins["42"] = ("reaction", 100)
+        vote_bot.retract_vote_callback.side_effect = RuntimeError("db down")
+        await vote_bot._handle_reaction(self._reaction_update(100, [], ["👍"]), MagicMock())
+        assert vote_bot._item_votes["42"] == Vote("up", 1)
+        vote_bot.application.bot.edit_message_reply_markup.assert_not_awaited()
+        assert "Couldn't confirm" in vote_bot.application.bot.send_message.call_args[1]["text"]
+        # Retrying works even if the first delete had gone through after all
+        vote_bot.retract_vote_callback.side_effect = None
+        vote_bot.retract_vote_callback.return_value = {"removed": 0, "latest": None}
+        await vote_bot._handle_reaction(self._reaction_update(100, ["👍"], []), MagicMock())
+        await vote_bot._handle_reaction(self._reaction_update(100, [], ["👍"]), MagicMock())
+        assert "42" not in vote_bot._item_votes
+
+    @pytest.mark.asyncio
+    async def test_retraction_shows_the_vote_that_counts_now(self, vote_bot):
+        vote_bot._message_items[100] = "42"
+        vote_bot.retract_vote_callback.return_value = {"removed": 1, "latest": {
+            "id": 3, "value": "up", "strength": 2, "source": "button", "telegram_message_id": 90,
+        }}
+        await vote_bot._handle_reaction(self._reaction_update(100, [], ["👎"]), MagicMock())
+        assert vote_bot._item_votes["42"] == Vote("up", 2)
+        keyboard = vote_bot.application.bot.edit_message_reply_markup.call_args[1]["reply_markup"]
+        assert keyboard.inline_keyboard[0][0].text == "🔥"
 
     @pytest.mark.asyncio
     async def test_unknown_message_falls_back_to_lookup(self, vote_bot):
@@ -1396,15 +1535,329 @@ class TestQuotedRowPersistence:
         kwargs = vote_bot.application.bot.edit_message_reply_markup.call_args[1]
         assert kwargs["reply_markup"].inline_keyboard[-1][0].callback_data == "qt:777"
 
-    @pytest.mark.asyncio
-    async def test_qt_does_not_overwrite_existing_message_mapping(self, vote_bot, sample_tweet):
-        already_sent = dict(sample_tweet, item_id="9", telegram_message_id=321)
-        vote_bot.like_tweet_callback = AsyncMock(return_value=already_sent)
+
+class TestAlreadySent:
+    """Tapping the quoted / parent button for a tweet that is in the chat."""
+
+    def _bot(self, vote_bot, sample_tweet, **row):
+        vote_bot.like_tweet_callback = AsyncMock(return_value=dict(sample_tweet, item_id="9", **row))
         vote_bot.mark_sent_callback = AsyncMock()
-        update, query = _query("qt:9")
+        return vote_bot.application.bot.send_message
+
+    async def _tap(self, vote_bot):
+        update, _ = _query("qt:9")
         await vote_bot._handle_feedback(update, MagicMock())
-        vote_bot.mark_sent_callback.assert_not_awaited()
-        assert vote_bot._message_items[555] == "9"  # new copy still resolves in memory
+
+    @pytest.mark.asyncio
+    async def test_replies_to_stored_message_instead_of_copying(self, vote_bot, sample_tweet):
+        send = self._bot(vote_bot, sample_tweet, telegram_message_id=321, telegram_chat_id=12345)
+        await self._tap(vote_bot)
+        send.assert_awaited_once()
+        kwargs = send.call_args[1]
+        assert kwargs["reply_to_message_id"] == 321
+        assert "Already here" in kwargs["text"] and "reply_markup" not in kwargs
+        vote_bot.mark_sent_callback.assert_not_awaited()  # the original stays the item's message
+
+    @pytest.mark.asyncio
+    async def test_memory_serves_when_row_has_no_message_yet(self, vote_bot, sample_tweet):
+        send = self._bot(vote_bot, sample_tweet)
+        vote_bot._message_items[77] = "9"
+        await self._tap(vote_bot)
+        assert send.call_args[1]["reply_to_message_id"] == 77
+
+    @pytest.mark.asyncio
+    async def test_known_original_needs_no_lookup(self, vote_bot, sample_tweet):
+        send = self._bot(vote_bot, sample_tweet)
+        vote_bot._message_items[77] = "9"
+        vote_bot.like_tweet_callback.side_effect = RuntimeError("db down")
+        await self._tap(vote_bot)
+        assert send.call_args[1]["reply_to_message_id"] == 77
+
+    @pytest.mark.asyncio
+    async def test_second_tap_points_at_original_not_at_pointer(self, vote_bot, sample_tweet):
+        send = self._bot(vote_bot, sample_tweet, telegram_message_id=321, telegram_chat_id=12345)
+        await self._tap(vote_bot)
+        assert vote_bot._message_items[555] == "9"  # a note on the pointer reaches the tweet
+        await self._tap(vote_bot)
+        assert [c[1]["reply_to_message_id"] for c in send.call_args_list] == [321, 321]
+
+    @pytest.mark.asyncio
+    async def test_deleted_message_gets_a_new_copy_that_becomes_the_original(self, vote_bot, sample_tweet):
+        send = self._bot(vote_bot, sample_tweet, telegram_message_id=321, telegram_chat_id=12345)
+
+        async def reply_fails(**kw):
+            if kw.get("reply_to_message_id") == 321:
+                raise telegram.error.BadRequest("Message to be replied not found")
+            return SimpleNamespace(message_id=600)
+        send.side_effect = reply_fails
+        await self._tap(vote_bot)
+        assert send.call_args[1]["reply_markup"].inline_keyboard[0][0].callback_data == "vote:9:up:2"
+        vote_bot.mark_sent_callback.assert_awaited_once_with("9", 600)
+        await self._tap(vote_bot)
+        assert send.call_args[1]["reply_to_message_id"] == 600
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [
+        telegram.error.TimedOut(), telegram.error.BadRequest("Chat not found"),
+    ])
+    async def test_other_errors_send_no_copy_and_keep_mapping(self, vote_bot, sample_tweet, error):
+        send = self._bot(vote_bot, sample_tweet)
+        vote_bot._message_items[77] = "9"
+        send.side_effect = error
+        await self._tap(vote_bot)
+        send.assert_awaited_once()
+        assert vote_bot._message_items[77] == "9"
+
+    @pytest.mark.asyncio
+    async def test_replacement_copy_keeps_delivery_time(self, vote_bot, sample_tweet):
+        send = self._bot(vote_bot, sample_tweet, telegram_message_id=321, telegram_chat_id=12345,
+                         sent_to_telegram="2026-12-13T08:00:00Z")
+        send.side_effect = [
+            telegram.error.BadRequest("Message to be replied not found"),
+            SimpleNamespace(message_id=600),
+        ]
+        await self._tap(vote_bot)
+        vote_bot.mark_sent_callback.assert_awaited_once_with("9", 600, replacement=True)
+
+    async def _react(self, vote_bot, message_id, new, old):
+        update = MagicMock()
+        update.message_reaction = SimpleNamespace(
+            chat=SimpleNamespace(id=12345), message_id=message_id,
+            new_reaction=[SimpleNamespace(emoji=e) for e in new],
+            old_reaction=[SimpleNamespace(emoji=e) for e in old],
+        )
+        await vote_bot._handle_reaction(update, MagicMock())
+        await _settle(vote_bot)
+
+    @pytest.mark.asyncio
+    async def test_reaction_on_pointer_updates_the_original(self, vote_bot, sample_tweet):
+        self._bot(vote_bot, sample_tweet, telegram_message_id=321, telegram_chat_id=12345)
+        await self._tap(vote_bot)
+        edit = vote_bot.application.bot.edit_message_reply_markup
+        await self._react(vote_bot, 555, ["👍"], [])
+        assert edit.call_args[1]["message_id"] == 321
+        assert edit.call_args[1]["reply_markup"].inline_keyboard[0][0].callback_data == "voted"
+        await self._react(vote_bot, 555, [], ["👍"])
+        vote_bot.retract_vote_callback.assert_awaited_once_with("9", 555)
+        assert edit.call_args[1]["message_id"] == 321
+        assert edit.call_args[1]["reply_markup"].inline_keyboard[0][0].callback_data == "vote:9:up:2"
+
+    @pytest.mark.asyncio
+    async def test_removing_pointer_reaction_keeps_newer_vote_on_original(self, vote_bot, sample_tweet):
+        self._bot(vote_bot, sample_tweet, telegram_message_id=321, telegram_chat_id=12345)
+        await self._tap(vote_bot)
+        await self._react(vote_bot, 555, ["👍"], [])
+        update, _ = _query("vote:9:up:2", message_id=321)
+        await vote_bot._handle_feedback(update, MagicMock())
+        await self._react(vote_bot, 555, [], ["👍"])
+        # Its own row goes (an Undo must not bring it back); the button vote stays
+        vote_bot.retract_vote_callback.assert_awaited_once_with("9", 555)
+        assert vote_bot._item_votes["9"] == Vote("up", 2)
+        assert "9" in vote_bot._pending_feedback  # still inside its undo window
+
+    @pytest.mark.asyncio
+    async def test_removal_after_restart_that_matches_no_row_changes_nothing(self, vote_bot):
+        vote_bot._message_items[321] = "9"
+        vote_bot.retract_vote_callback = AsyncMock(return_value={
+            "removed": 0, "latest": {"id": 5, "value": "up", "strength": 1},
+        })
+        await self._react(vote_bot, 321, [], ["👍"])
+        vote_bot.application.bot.edit_message_reply_markup.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("chat", [999, None])
+    async def test_message_of_another_chat_is_not_pointed_at(self, vote_bot, sample_tweet, chat):
+        send = self._bot(vote_bot, sample_tweet, telegram_message_id=321, telegram_chat_id=chat)
+        await self._tap(vote_bot)
+        send.assert_awaited_once()
+        assert "reply_to_message_id" not in send.call_args[1]
+        vote_bot.mark_sent_callback.assert_awaited_once_with("9", 555)
+
+    @pytest.mark.asyncio
+    async def test_sent_by_digest_during_lookup(self, vote_bot, sample_tweet):
+        send = self._bot(vote_bot, sample_tweet)
+
+        async def lookup(item_id):
+            vote_bot._message_items[77] = "9"  # the digest delivers it meanwhile
+            return dict(sample_tweet, item_id="9")
+        vote_bot.like_tweet_callback = AsyncMock(side_effect=lookup)
+        await self._tap(vote_bot)
+        send.assert_awaited_once()
+        assert send.call_args[1]["reply_to_message_id"] == 77
+
+    @pytest.mark.asyncio
+    async def test_note_on_pointer_from_before_restart_is_not_captured(self, vote_bot):
+        from src.feedback_flow import ALREADY_HERE
+        vote_bot.like_tweet_callback = AsyncMock()
+        message = MagicMock(text="see https://x.com/a/status/1 too")
+        message.reply_text = AsyncMock()
+        message.reply_to_message = SimpleNamespace(message_id=555, text=ALREADY_HERE, reply_markup=None)
+        assert await vote_bot._handle_text_signals(MagicMock(message=message)) is True
+        assert "Reply to the tweet itself" in message.reply_text.call_args[0][0]
+        vote_bot.like_tweet_callback.assert_not_awaited()
+        vote_bot.note_callback.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_tweet_still_to_come_in_running_digest(self, vote_bot, sample_tweet):
+        send = self._bot(vote_bot, sample_tweet)
+        other, own = DigestRun({"9": 3}), DigestRun({"9": 14})
+        own.messages.add(100)  # the tapped message
+        vote_bot._digest_runs = [other, own]
+        await self._tap(vote_bot)
+        vote_bot.like_tweet_callback.assert_not_awaited()
+        assert "#14" in send.call_args[1]["text"]
+        vote_bot._digest_runs = [other]  # tapped from outside that digest: its number means nothing
+        await self._tap(vote_bot)
+        assert "coming up" in send.call_args[1]["text"] and "#" not in send.call_args[1]["text"]
+
+
+class TestDigestPositionLabels:
+    @staticmethod
+    def _tweet(sample_tweet, item_id, quotes=None, replies_to=None):
+        refs = [{"type": "quoted", "id": quotes}] if quotes else []
+        refs += [{"type": "replied_to", "id": replies_to}] if replies_to else []
+        return dict(sample_tweet, item_id=item_id, raw_data={"referenced_tweets": refs})
+
+    @staticmethod
+    async def _labels(vote_bot, groups, fail=()):
+        """{item_id: [texts of its qt: buttons]} for a digest of ``groups``."""
+        seen, n = {}, iter(range(1000, 2000))
+
+        async def send(**kw):
+            markup = kw.get("reply_markup")
+            if markup:
+                item_id = markup.inline_keyboard[0][0].callback_data.split(":")[1]
+                if item_id in fail:
+                    raise RuntimeError("rejected")
+                seen[item_id] = [b.text for r in markup.inline_keyboard for b in r
+                                 if b.callback_data.startswith("qt:")]
+            return SimpleNamespace(message_id=next(n))
+        vote_bot.application.bot.send_message = AsyncMock(side_effect=send)
+        await vote_bot.send_daily_digest(groups, delay_seconds=0)
+        return seen
+
+    @pytest.mark.asyncio
+    async def test_below_above_and_absent(self, vote_bot, sample_tweet):
+        t = lambda *a, **k: self._tweet(sample_tweet, *a, **k)
+        seen = await self._labels(vote_bot, [
+            [t("1", quotes="3")], [t("2", quotes="404")], [t("3"), t("4", replies_to="3")],
+        ])
+        assert seen == {
+            "1": ["💬 Quoted tweet is #3 below"],
+            "2": ["💬 Vote quoted tweet"],
+            "3": [],
+            "4": ["↩️ Parent tweet is #3 above"],
+        }
+        assert vote_bot._digest_runs == []
+
+    @pytest.mark.asyncio
+    async def test_quote_and_parent_of_the_same_tweet_keep_their_own_labels(self, vote_bot, sample_tweet):
+        from src.feedback_flow import vote_buttons
+        seen = await self._labels(vote_bot, [
+            [self._tweet(sample_tweet, "1")], [self._tweet(sample_tweet, "2", quotes="1", replies_to="1")],
+        ])
+        texts = ["💬 Quoted tweet is #1 above", "↩️ Parent tweet is #1 above"]
+        assert seen["2"] == texts
+        # ... and when read back from the message after a restart
+        _, query = _query("fav:a:2")
+        query.message.reply_markup = vote_buttons(
+            "2", "a", quoted_id="1", parent_id="1", quoted_label=texts[0], parent_label=texts[1],
+        )
+        vote_bot._link_labels.clear()
+        links = await vote_bot._links_for("2", query)
+        assert [links["quoted_label"], links["parent_label"]] == texts
+
+    @pytest.mark.asyncio
+    async def test_item_that_failed_to_send_is_not_pointed_at(self, vote_bot, sample_tweet):
+        seen = await self._labels(vote_bot, [
+            [self._tweet(sample_tweet, "1")], [self._tweet(sample_tweet, "2", quotes="1")],
+        ], fail={"1"})
+        assert seen["2"] == ["💬 Vote quoted tweet"]
+
+    @pytest.mark.asyncio
+    async def test_pending_shrinks_as_items_go_out(self, vote_bot, sample_tweet):
+        left = []
+
+        async def on_sent(item, mid):
+            left.append(dict(vote_bot._digest_runs[0].pending))
+        await vote_bot.send_daily_digest(
+            [[self._tweet(sample_tweet, "1")], [self._tweet(sample_tweet, "2")]],
+            delay_seconds=0, on_sent=on_sent,
+        )
+        assert left == [{"2": 2}, {}]
+
+    @pytest.mark.asyncio
+    async def test_cancelled_run_leaves_the_other_runs_pending_alone(self, vote_bot, sample_tweet):
+        block = asyncio.Event()
+
+        async def on_sent(item, mid):
+            await block.wait()
+        groups = [[self._tweet(sample_tweet, "1")], [self._tweet(sample_tweet, "2")]]
+        runs = [
+            asyncio.create_task(vote_bot.send_daily_digest(groups, delay_seconds=0, on_sent=on_sent))
+            for _ in range(2)
+        ]
+        while len(vote_bot._digest_runs) < 2 or any("1" in r.pending for r in vote_bot._digest_runs):
+            await asyncio.sleep(0)
+        runs[0].cancel()
+        await asyncio.gather(runs[0], return_exceptions=True)
+        assert [r.pending for r in vote_bot._digest_runs] == [{"2": 2}]
+        block.set()
+        await runs[1]
+        assert vote_bot._digest_runs == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failed_save", [False, True])
+    async def test_label_survives_vote_after_restart(self, vote_bot, failed_save):
+        from src.feedback_flow import vote_buttons
+        vote_bot.lookup_message_callback = AsyncMock(return_value={
+            "item_id": "42", "raw_data": {"referenced_tweets": [{"type": "quoted", "id": "777"}]},
+        })
+        label = "💬 Quoted tweet is #5 below"
+        grace, _, release = _gate_vote_flow(vote_bot, RuntimeError("db down"))
+        update, query = _query("vote:42:up:1")
+        query.message.reply_markup = vote_buttons("42", "alice", quoted_id="777", quoted_label=label)
+        await vote_bot._handle_feedback(update, MagicMock())
+        if failed_save:
+            task = vote_bot._pending_feedback["42"]["task"]
+            grace.set(); release.set()
+            await task
+            edit = vote_bot.application.bot.edit_message_reply_markup
+        else:
+            update, query = _query("undo:42")  # this one carries the voted keyboard
+            await vote_bot._handle_feedback(update, MagicMock())
+            edit = query.edit_message_reply_markup
+        await _settle(vote_bot)
+        assert edit.call_args[1]["reply_markup"].inline_keyboard[-1][0].text == label
+
+    @pytest.mark.asyncio
+    async def test_undo_keeps_label(self, vote_bot, sample_tweet):
+        await self._labels(vote_bot, [
+            [self._tweet(sample_tweet, "1", quotes="2")], [self._tweet(sample_tweet, "2")],
+        ])
+        mid = next(m for m, i in vote_bot._message_items.items() if i == "1")
+        update, _ = _query("vote:1:up:1", message_id=mid)
+        await vote_bot._handle_feedback(update, MagicMock())
+        update, query = _query("undo:1", message_id=mid)
+        await vote_bot._handle_feedback(update, MagicMock())
+        await _settle(vote_bot)
+        rows = query.edit_message_reply_markup.call_args[1]["reply_markup"].inline_keyboard
+        assert rows[-1][0].text == "💬 Quoted tweet is #2 below"
+
+    @pytest.mark.asyncio
+    async def test_fav_after_restart_keeps_label_from_message(self, vote_bot):
+        from src.feedback_flow import vote_buttons
+        vote_bot.favorite_author_callback = AsyncMock(return_value="favorited")
+        vote_bot.lookup_message_callback = AsyncMock(return_value={
+            "item_id": "42", "raw_data": {"referenced_tweets": [{"type": "quoted", "id": "777"}]},
+        })
+        update, query = _query("fav:alice:42")
+        query.message.reply_markup = vote_buttons(
+            "42", "alice", quoted_id="777", quoted_label="💬 Quoted tweet is #5 below",
+        )
+        await vote_bot._handle_feedback(update, MagicMock())
+        rows = query.edit_message_reply_markup.call_args[1]["reply_markup"].inline_keyboard
+        assert rows[-1][0].text == "💬 Quoted tweet is #5 below"
 
 
 class TestRetweetHeader:
@@ -2291,8 +2744,9 @@ class TestCancelDuringWrite:
             return 7
         vote_bot.feedback_callback = AsyncMock(side_effect=slow_insert)
 
-        async def retract(item_id):
+        async def retract(item_id, message_id):
             order.append("retract")
+            return {"removed": 0, "latest": None}
         vote_bot.retract_vote_callback = AsyncMock(side_effect=retract)
         vote_bot._grace_wait = AsyncMock()  # undo window ends at once
 

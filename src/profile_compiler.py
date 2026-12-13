@@ -68,14 +68,22 @@ WRITE_TOOL = {
 
 
 def group_signals(rows: list[dict]) -> dict[str, dict]:
-    """Group signal rows (with embedded item) by domain.
+    """Group signal rows (with embedded item, newest first) by domain.
+
+    Signals are append-only, so a changed vote leaves its older rows behind:
+    only the latest vote per item counts. Notes are all kept.
 
     Returns:
         {domain: {"up": [...], "down": [...], "skip": [...], "notes": [...]}} where each
         entry is {text, reason, strength, created_at, author}.
     """
     groups: dict[str, dict] = defaultdict(lambda: {"up": [], "down": [], "skip": [], "notes": []})
+    voted: set[str] = set()
     for row in rows:
+        if row["kind"] == "vote" and row.get("item_id"):
+            if row["item_id"] in voted:
+                continue  # superseded by a newer vote
+            voted.add(row["item_id"])
         item = row.get("items") or {}
         domain = item.get("domain") or "other"
         text = (item.get("title") or "").strip()

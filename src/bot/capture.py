@@ -25,6 +25,7 @@ from src.bot.constants import (
 from src.capture import USAGE, classify_lines, classify_message, forward_origin
 from src.content import is_blog_content, is_http_url, is_tweet_url, is_twitter_profile_url
 from src.bot.feedback import LOOKUP_FAILED, UNKNOWN_VOTE
+from src.feedback_flow import ALREADY_HERE
 from src.feedback_flow import (
     Vote,
     is_closed_reason_message,
@@ -124,6 +125,13 @@ class CaptureMixin:
             # 4. Neither a linked prompt nor an item, but reads like a closed
             # reason prompt (sent before links existed).
             replied_text = getattr(replied, "text", None)
+            if not item_id and replied_text == ALREADY_HERE:
+                # A pointer from before a restart: which tweet it meant is
+                # lost, and the note must not be captured as a new item.
+                await message.reply_text(
+                    "⌛ I no longer know which tweet that was. Reply to the tweet itself to add a note."
+                )
+                return True
             if not item_id and isinstance(replied_text, str) and is_closed_reason_message(replied_text):
                 await message.reply_text(UNKNOWN_VOTE)
                 return True
