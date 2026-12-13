@@ -418,27 +418,36 @@ class DatabaseClient:
             logger.error(f"Error updating vote reason: {e}")
             raise
 
-    def delete_vote(self, signal_id: int) -> None:
-        """Remove one vote row."""
-        self.client.table("signals").delete().eq("id", signal_id).eq("kind", "vote").execute()
-
-    def retract_reaction(self, item_id: str, message_id: int) -> dict:
-        """Remove the vote an emoji reaction on this message cast, and only
-        that: button votes and reactions on other messages stay. Errors
-        propagate: a failed delete is not "taken back".
-
-        Returns:
-            {"removed": rows deleted, "latest": the vote row that counts now, or None}
-        """
-        result = (
+    def _delete_reaction_votes(
+        self, item_id: str, message_id: int, before_id: Optional[int] = None,
+    ) -> int:
+        """Delete the votes emoji reactions on this message cast, and only
+        those: button votes and reactions on other messages stay. With
+        ``before_id``, only rows older than that one. Returns the count."""
+        query = (
             self.client.table("signals").delete()
             .eq("item_id", item_id)
             .eq("kind", "vote")
             .eq("source", "reaction")
             .eq("telegram_message_id", message_id)
-            .execute()
         )
-        removed = len(result.data or [])
+        if before_id is not None:
+            query = query.lt("id", before_id)
+        return len(query.execute().data or [])
+
+    def delete_replaced_reaction(self, item_id: str, message_id: int, new_id: int) -> None:
+        """The reaction on this message changed and its new vote was saved as
+        ``new_id``: drop what it expressed before."""
+        self._delete_reaction_votes(item_id, message_id, before_id=new_id)
+
+    def retract_reaction(self, item_id: str, message_id: int) -> dict:
+        """Remove the vote the reaction on this message cast. Errors
+        propagate: a failed delete is not "taken back".
+
+        Returns:
+            {"removed": rows deleted, "latest": the vote row that counts now, or None}
+        """
+        removed = self._delete_reaction_votes(item_id, message_id)
         logger.info(f"Reaction retracted for item {item_id}: {removed} vote(s) deleted")
         return {"removed": removed, "latest": self.latest_vote(item_id)}
 
@@ -650,7 +659,7 @@ class DatabaseClient:
         return out
 
     def get_author_stats(self) -> list[dict]:
-        """Aggregate author performance from votes.
+        """Aggregate author performance from votes (the latest one per item).
 
         Returns:
             List of author stat dicts sorted by weighted score desc, each with:
@@ -672,8 +681,11 @@ class DatabaseClient:
         favorites = set(self.get_favorite_authors())
         muted = set(self.get_muted_authors())
 
+        # Oldest first, so later rows overwrite: a changed vote counts once
+        latest = {row.get("item_id") or row.get("id"): row for row in rows}
+
         authors: dict[str, dict] = {}
-        for row in rows:
+        for row in latest.values():
             item = row.get("items")
             if not item or not item.get("author_username"):
                 logger.warning(f"Orphaned vote (no item/author): signal id={row.get('id')}")

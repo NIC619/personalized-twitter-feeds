@@ -1070,6 +1070,31 @@ class TestMeh:
         vote_bot.meh_callback.assert_not_awaited()
 
 
+class TestVoteOnTwoCards:
+    @pytest.mark.asyncio
+    async def test_second_card_takes_the_undo_from_the_first(self, vote_bot):
+        first, _ = _query("vote:42:up:1", message_id=100)
+        await vote_bot._handle_feedback(first, MagicMock())
+        second, _ = _query("vote:42:down:1", message_id=200)
+        await vote_bot._handle_feedback(second, MagicMock())
+        edit = vote_bot.application.bot.edit_message_reply_markup.call_args[1]
+        assert edit["message_id"] == 100
+        assert edit["reply_markup"].inline_keyboard[0][0].callback_data == "vote:42:up:2"
+
+        # A tap that was already on its way must not touch the second card's vote
+        stale, query = _query("undo:42", message_id=100)
+        await vote_bot._handle_feedback(stale, MagicMock())
+        assert vote_bot._pending_feedback["42"]["message_id"] == 200
+        assert vote_bot._item_votes["42"] == Vote("down", 1)
+        rows = query.edit_message_reply_markup.call_args[1]["reply_markup"].inline_keyboard
+        assert rows[0][0].callback_data == "vote:42:up:2"
+
+        undo, _ = _query("undo:42", message_id=200)
+        await vote_bot._handle_feedback(undo, MagicMock())
+        assert "42" not in vote_bot._pending_feedback
+        await _settle(vote_bot)
+
+
 class TestReactions:
     def _reaction_update(self, message_id, new, old, chat_id=12345):
         mr = SimpleNamespace(
@@ -1167,7 +1192,49 @@ class TestReactions:
         assert vote_bot._item_votes["42"] == Vote("up", 1)
         keyboard = vote_bot.application.bot.edit_message_reply_markup.call_args[1]["reply_markup"]
         assert keyboard.inline_keyboard[0][0].text == "👍"
-        assert "earlier 👍 still counts" in vote_bot.application.bot.send_message.call_args[1]["text"]
+        assert "What counts now: 👍" in vote_bot.application.bot.send_message.call_args[1]["text"]
+
+    @pytest.mark.asyncio
+    async def test_failed_change_after_restart_trusts_the_database(self, vote_bot):
+        """old_reaction shows 👍, but no vote of it was ever saved."""
+        vote_bot._message_items[100] = "42"
+        vote_bot.latest_vote_callback = AsyncMock(return_value=None)
+        vote_bot.feedback_callback.side_effect = RuntimeError("db down")
+        await vote_bot._handle_reaction(self._reaction_update(100, ["👎"], ["👍"]), MagicMock())
+        assert "42" not in vote_bot._item_votes
+        assert "What counts now" not in vote_bot.application.bot.send_message.call_args[1]["text"]
+
+    @pytest.mark.asyncio
+    async def test_failed_reaction_over_pending_button_shows_older_saved_vote(self, vote_bot):
+        vote_bot._message_items[200] = "42"
+        vote_bot.latest_vote_callback = AsyncMock(return_value={
+            "id": 1, "value": "up", "strength": 2, "source": "button", "telegram_message_id": 90,
+        })
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        vote_bot.feedback_callback.side_effect = RuntimeError("db down")
+        await vote_bot._handle_reaction(self._reaction_update(200, ["👎"], []), MagicMock())
+        await _settle(vote_bot)
+        assert vote_bot._item_votes["42"] == Vote("up", 2)
+        assert vote_bot._vote_origins["42"] == ("button", 90)
+        assert "What counts now: 🔥" in vote_bot.application.bot.send_message.call_args[1]["text"]
+
+    @pytest.mark.asyncio
+    async def test_first_reaction_replaces_nothing(self, vote_bot):
+        """A pending button vote is cancelled, but no saved row is the reaction's to delete."""
+        vote_bot._message_items[200] = "42"
+        update, _ = _query("vote:42:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        await vote_bot._handle_reaction(self._reaction_update(200, ["👎"], []), MagicMock())
+        await _settle(vote_bot)
+        assert "replace" not in vote_bot.feedback_callback.call_args[1]
+
+    @pytest.mark.asyncio
+    async def test_changed_reaction_is_saved_even_if_it_matches_the_current_vote(self, vote_bot):
+        vote_bot._message_items[100] = "42"
+        vote_bot._item_votes["42"] = Vote("down", 1)  # cast on another card
+        await vote_bot._handle_reaction(self._reaction_update(100, ["👎"], ["👍"]), MagicMock())
+        assert vote_bot.feedback_callback.call_args[1]["replace"] is True
 
     @pytest.mark.asyncio
     async def test_failed_retraction_keeps_vote_and_reports(self, vote_bot):

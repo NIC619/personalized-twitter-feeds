@@ -239,6 +239,9 @@ def init_components(settings, num_tweets=None, hours=None):
     async def on_retract_vote(item_id: str, message_id: int) -> dict:
         return await asyncio.to_thread(db.retract_reaction, item_id, message_id)
 
+    async def on_latest_vote(item_id: str) -> dict | None:
+        return await asyncio.to_thread(db.latest_vote, item_id)
+
     async def on_note(item_id: str, text: str, telegram_message_id: int) -> None:
         await asyncio.to_thread(
             db.save_signal, item_id, "note", None, 1, text, "reply", telegram_message_id,
@@ -492,6 +495,7 @@ def init_components(settings, num_tweets=None, hours=None):
         reason_callback=on_reason,
         reason_confirm_callback=on_reason_confirm,
         retract_vote_callback=on_retract_vote,
+        latest_vote_callback=on_latest_vote,
         note_callback=on_note,
         open_callback=on_open,
         lookup_message_callback=on_lookup_message,

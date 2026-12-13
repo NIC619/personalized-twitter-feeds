@@ -830,7 +830,8 @@ async def feedback_handler(
         embedding_manager: Optional EmbeddingManager to embed voted item
         strength: 1 normal, 2 strong (🔥)
         source: 'button' | 'reaction' | 'like_cmd'
-        replace: Delete the item's previous vote, once this one is saved
+        replace: The reaction on this message changed: once this vote is
+            saved, delete the one it expressed before
 
     Returns:
         The inserted vote row's id (None if the insert returned no row).
@@ -840,12 +841,6 @@ async def feedback_handler(
     """
     # Blocking (Supabase, OpenAI): off the event loop that serves Telegram.
     def _persist() -> Optional[int]:
-        replaced = None
-        if replace:
-            try:
-                replaced = db.latest_vote(item_id)
-            except Exception as e:
-                logger.warning(f"Previous vote lookup failed for {item_id}: {e}")
         try:
             row = db.save_signal(
                 item_id=item_id,
@@ -864,12 +859,12 @@ async def feedback_handler(
             logger.error(f"Error saving vote: {e}")
             raise
         signal_id = row.get("id") if isinstance(row, dict) else None
-        if replaced and signal_id is not None:
+        if replace and signal_id is not None:
             # Only now: had the insert failed, the old vote must still count.
             try:
-                db.delete_vote(replaced["id"])
+                db.delete_replaced_reaction(item_id, telegram_message_id, signal_id)
             except Exception as e:
-                logger.warning(f"Replaced vote {replaced['id']} not deleted: {e}")
+                logger.warning(f"Replaced reaction vote on {item_id} not deleted: {e}")
 
         # Embed the item for RAG (skip if already embedded)
         if embedding_manager and embedding_manager.enabled:

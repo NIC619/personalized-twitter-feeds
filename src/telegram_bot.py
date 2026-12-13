@@ -83,6 +83,7 @@ class TelegramCurator(
         reason_callback: Optional[Callable] = None,
         reason_confirm_callback: Optional[Callable] = None,
         retract_vote_callback: Optional[Callable] = None,
+        latest_vote_callback: Optional[Callable] = None,
         note_callback: Optional[Callable] = None,
         open_callback: Optional[Callable] = None,
         lookup_message_callback: Optional[Callable] = None,
@@ -99,7 +100,8 @@ class TelegramCurator(
             bot_token: Telegram bot token from BotFather
             chat_id: Target chat ID to send messages to
             feedback_callback: Async callback function(item_id, vote, message_id);
-                replace=True also deletes the item's previous vote once this one is saved
+                replace=True also deletes what the reaction on that message expressed
+                before, once this vote is saved
             favorite_author_callback: Async callback function(username) → state string
             mute_author_callback: Async callback function(username) → state string
             unstar_author_callback: Async callback function(username) → True if the author was starred
@@ -127,6 +129,8 @@ class TelegramCurator(
             retract_vote_callback: Async function(item_id, message_id) → {"removed": n,
                 "latest": vote row or None}; takes back the vote a reaction on that
                 message cast, and says which vote counts now
+            latest_vote_callback: Async function(item_id) → the saved vote row that
+                counts, or None
             note_callback: Async function(item_id, text, telegram_message_id) → None
             open_callback: Async function(item_id) → destination URL or None; records the open
             lookup_message_callback: Async function(telegram_message_id) → item dict or None
@@ -175,6 +179,7 @@ class TelegramCurator(
         self.reason_callback = reason_callback
         self.reason_confirm_callback = reason_confirm_callback
         self.retract_vote_callback = retract_vote_callback
+        self.latest_vote_callback = latest_vote_callback
         self.note_callback = note_callback
         self.open_callback = open_callback
         self.lookup_message_callback = lookup_message_callback
@@ -208,6 +213,7 @@ class TelegramCurator(
         self._link_labels: dict[int, dict[str, str]] = {}  # message_id → quoted_label / parent_label naming a digest position
         self._digest_runs: list[DigestRun] = []  # digests being sent right now
         self._pointer_messages: dict[int, int] = {}  # "already here" reply → the item message it points at
+        self._saved_votes: dict[str, tuple[Vote, tuple]] = {}  # item_id → last vote known saved, and its origin
         self._vote_origins: dict[str, tuple[str, int]] = {}  # item_id → (source, message_id) of its latest vote
         self._rejected_chats: set[str] = set()  # foreign chats already logged once
         logger.info("Telegram bot initialized")

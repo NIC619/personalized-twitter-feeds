@@ -92,6 +92,16 @@ _LINK_ATTEMPTS = 3
 _RETRY_TEXT = "⚠️ Couldn't check that prompt right now. Try again in a moment."
 
 
+def _row_vote(row: Optional[dict]) -> Optional[tuple[Vote, tuple]]:
+    """(vote, (source, message_id)) of a saved vote row, or None."""
+    if not row:
+        return None
+    return (
+        Vote(row["value"], row.get("strength") or 1),
+        (row.get("source"), row.get("telegram_message_id")),
+    )
+
+
 def _reply_target_missing(error: Exception) -> bool:
     """True if Telegram refused a reply because the message replied to is
     gone ("Message to be replied not found" and its variants), as opposed to
@@ -219,6 +229,17 @@ class FeedbackMixin:
         elif data.startswith("undo:"):
             _, _, item_id = data.partition(":")
             pending = self._pending_feedback.get(item_id)
+            if pending and pending["message_id"] != query.message.message_id:
+                # The vote in progress was cast on another card: not this
+                # button's to undo. Just take the stale button away.
+                logger.info(f"Stale undo: item={item_id}, voted on another card since")
+                links = await self._links_for(item_id, query)
+                await self._set_keyboard(
+                    query.message.message_id,
+                    self._make_tweet_buttons(item_id, self._tweet_authors.get(item_id), **links),
+                    query=query,
+                )
+                return
             if pending is None or pending.get("writing"):
                 logger.info(f"Undo too late: item={item_id}, already saved")
                 vote = self._item_votes.get(item_id)
@@ -524,21 +545,19 @@ class FeedbackMixin:
         grace: bool,
         query=None,
         reason: Optional[str] = None,
-        replaces: Optional[Vote] = None,
+        replace: bool = False,
     ) -> None:
         """Register a vote: show it, save it (after an undo grace period for
         buttons), then ask the model to propose a reason unless ``reason``
-        was given by the user. ``replaces`` is the vote a changed reaction
-        takes the place of: it is deleted once this one is saved, and shown
-        again if the save fails."""
+        was given by the user. ``replace``: the reaction on this message
+        changed, so what it expressed before goes once this one is saved."""
+        # A vote still pending from another card of this item is superseded:
+        # that card gets its buttons back, so its Undo can't act on this vote.
         pending = self._pending_feedback.get(item_id)
-        unsaved = bool(pending) and not pending.get("writing")
-        fallback = replaces and (
-            replaces, self._vote_origins.get(item_id, ("reaction", message_id)),
+        other_card = bool(pending) and (
+            self._card_of(pending["message_id"]) != self._card_of(message_id)
         )
-        await self._cancel_vote(item_id, restore_keyboard=False)
-        if unsaved or (pending and item_id not in self._item_votes):
-            fallback = None  # the earlier vote never reached the database
+        await self._cancel_vote(item_id, restore_keyboard=other_card)
         self._item_votes[item_id] = vote
         self._vote_origins[item_id] = (source, message_id)
         self._message_items[message_id] = item_id
@@ -574,7 +593,7 @@ class FeedbackMixin:
                         notes=notes,
                         strength=vote.strength,
                         source=source,
-                        **({"replace": True} if replaces else {}),
+                        **({"replace": True} if replace else {}),
                     )
                     logger.info(
                         f"Feedback recorded: item={item_id}, vote={vote.vote}, "
@@ -588,6 +607,8 @@ class FeedbackMixin:
             # The row this vote created, so its reason prompt writes to
             # exactly this row (or knows there is none).
             self._vote_signals[item_id] = (generation, signal_id, write_failed)
+            if not write_failed:
+                self._saved_votes[item_id] = (vote, (source, message_id))
             await self._link_prompt(item_id)
             staged = self._staged_prompts.pop(item_id, None)
             if staged is not None and signal_id is not None and self.link_prompt_callback:
@@ -601,7 +622,7 @@ class FeedbackMixin:
                 )
             self._pending_feedback.pop(item_id, None)
             if write_failed:
-                await self._vote_failed(item_id, message_id, generation, fallback)
+                await self._vote_failed(item_id, message_id, generation, buttons=grace)
             elif grace:
                 # Only if this vote is still the current one when the edit is
                 # sent: a newer vote's keyboard must not be overwritten.
@@ -625,16 +646,19 @@ class FeedbackMixin:
         self._background(self._propose_reason(item_id, vote, message_id, generation))
 
     async def _vote_failed(
-        self, item_id: str, message_id: int, generation: int,
-        fallback: Optional[tuple[Vote, tuple[str, int]]] = None,
+        self, item_id: str, message_id: int, generation: int, buttons: bool = True,
     ) -> None:
-        """The vote insert failed: forget the vote, drop its reason prompt,
-        give the vote buttons back and say so. With ``fallback`` (vote,
-        origin), that earlier saved vote still counts and is shown instead."""
+        """The vote insert failed: go back to the saved vote that counts, if
+        any, drop the failed one's reason prompt and say so. ``buttons``
+        gives the vote buttons back to try again; otherwise (a reaction) the
+        saved vote is shown when there is one."""
         if self._vote_generation.get(item_id) != generation:
             return  # a newer vote already took over
-        if fallback:
-            self._item_votes[item_id], self._vote_origins[item_id] = fallback
+        saved = await self._saved_vote(item_id)
+        if self._vote_generation.get(item_id) != generation:
+            return
+        if saved:
+            self._item_votes[item_id], self._vote_origins[item_id] = saved
         else:
             self._item_votes.pop(item_id, None)
             self._vote_origins.pop(item_id, None)
@@ -642,20 +666,38 @@ class FeedbackMixin:
         links = await self._links_for(item_id, message_id=message_id)
         await self._set_keyboard(
             message_id,
-            self._current_keyboard(item_id, self._tweet_authors.get(item_id), **links),
+            (self._make_tweet_buttons if buttons else self._current_keyboard)(
+                item_id, self._tweet_authors.get(item_id), **links,
+            ),
             item_id=item_id, generation=generation,
         )
         try:
             await self.application.bot.send_message(
                 chat_id=self.chat_id,
                 text=(
-                    f"⚠️ Couldn't save that vote. Your earlier {vote_label(fallback[0])} still counts."
-                    if fallback else "⚠️ Couldn't save that vote. Please vote again."
+                    f"⚠️ Couldn't save that vote. What counts now: {vote_label(saved[0])}. "
+                    "Vote again to change it."
+                    if saved else "⚠️ Couldn't save that vote. Please vote again."
                 ),
                 reply_to_message_id=message_id,
             )
         except Exception as e:
             logger.warning(f"Could not report failed vote for {item_id}: {e}")
+
+    async def _saved_vote(self, item_id: str) -> Optional[tuple[Vote, tuple]]:
+        """(vote, origin) of the saved vote that counts, or None. The database
+        decides; if it can't be read, the last one this process saved."""
+        if self.latest_vote_callback:
+            try:
+                return _row_vote(await self.latest_vote_callback(item_id))
+            except Exception as e:
+                logger.warning(f"Latest vote lookup failed for {item_id}: {e}")
+        return self._saved_votes.get(item_id)
+
+    def _card_of(self, message_id: int) -> int:
+        """The item message whose keyboard ``message_id`` stands for: itself,
+        or the original for an "already here" pointer."""
+        return self._pointer_messages.get(message_id, message_id)
 
     async def _grace_wait(self, delay: float) -> None:
         """The undo window. A method so tests can end it deterministically."""
@@ -670,6 +712,7 @@ class FeedbackMixin:
 
     async def _cancel_vote(self, item_id: str, restore_keyboard: bool = True) -> None:
         """Cancel a pending (unsaved) vote and clean up its reason prompt.
+        ``restore_keyboard`` gives its card the vote buttons back.
 
         A vote whose write already started is not cancelled: the insert runs
         in a worker thread and would commit anyway, untracked. Wait for it
@@ -678,15 +721,15 @@ class FeedbackMixin:
         pending = self._pending_feedback.pop(item_id, None)
         if pending and pending.get("writing"):
             await self._await_vote_write(pending["task"])
-            pending = None  # saved (or failed): nothing to restore
         elif pending:
             pending["task"].cancel()
         self._pending_reasons.pop(item_id, None)
         await self._remove_reason_prompt(item_id)
         if pending and restore_keyboard:
+            card = pending["message_id"]
+            links = await self._links_for(item_id, message_id=card)
             await self._set_keyboard(
-                pending["message_id"],
-                self._make_tweet_buttons(item_id, self._tweet_authors.get(item_id)),
+                card, self._make_tweet_buttons(item_id, self._tweet_authors.get(item_id), **links),
             )
 
     async def _set_keyboard(
@@ -1145,13 +1188,14 @@ class FeedbackMixin:
         if retracted:
             await self._retract_reaction(item_id, mr.message_id)
             return
-        # After a restart the in-memory vote is gone; Telegram's old_reaction
-        # still tells us what the previous reaction-vote was.
-        previous = self._item_votes.get(item_id) or before
-        if vote != previous:
-            await self._record_vote(
-                item_id, vote, mr.message_id, source="reaction", grace=False, replaces=previous,
-            )
+        if before is None and vote == self._item_votes.get(item_id):
+            return  # says what the item's vote already says
+        # A changed reaction is always recorded, even when it matches a vote
+        # cast elsewhere: its old row must not outlive what it now shows.
+        await self._record_vote(
+            item_id, vote, mr.message_id, source="reaction", grace=False,
+            replace=before is not None,
+        )
 
     async def _retract_reaction(self, item_id: str, message_id: int) -> None:
         """A vote reaction was removed from ``message_id``: take back the vote
@@ -1171,6 +1215,11 @@ class FeedbackMixin:
                     "Add the reaction and remove it again to retry."
                 )
                 return
+        latest = _row_vote(result.get("latest"))
+        if latest:
+            self._saved_votes[item_id] = latest
+        else:
+            self._saved_votes.pop(item_id, None)
         if item_id in self._pending_feedback:
             return  # a button vote inside its undo window is what shows
         origin = self._vote_origins.get(item_id)
@@ -1179,10 +1228,8 @@ class FeedbackMixin:
             return
         await self._cancel_vote(item_id, restore_keyboard=False)  # closes its reason prompt
         self._vote_generation[item_id] = self._vote_generation.get(item_id, 0) + 1
-        latest = result.get("latest")
         if latest:
-            self._item_votes[item_id] = Vote(latest["value"], latest.get("strength") or 1)
-            self._vote_origins[item_id] = (latest.get("source"), latest.get("telegram_message_id"))
+            self._item_votes[item_id], self._vote_origins[item_id] = latest
         else:
             self._item_votes.pop(item_id, None)
             self._vote_origins.pop(item_id, None)
