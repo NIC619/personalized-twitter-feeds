@@ -236,8 +236,8 @@ def init_components(settings, num_tweets=None, hours=None):
             expect_vote=vote, expect_strength=strength, expect_message_id=message_id,
         )
 
-    async def on_retract_vote(item_id: str) -> None:
-        await asyncio.to_thread(db.delete_latest_vote, item_id)
+    async def on_retract_vote(item_id: str, message_id: int | None = None) -> bool:
+        return await asyncio.to_thread(db.delete_latest_vote, item_id, message_id)
 
     async def on_note(item_id: str, text: str, telegram_message_id: int) -> None:
         await asyncio.to_thread(
@@ -261,9 +261,12 @@ def init_components(settings, num_tweets=None, hours=None):
             db.get_item_by_message_id, telegram_message_id, int(settings.telegram_chat_id),
         )
 
-    async def on_mark_sent(item_id: str, telegram_message_id: int) -> None:
+    async def on_mark_sent(
+        item_id: str, telegram_message_id: int, replacement: bool = False,
+    ) -> None:
         await asyncio.to_thread(
             db.mark_item_sent, item_id, telegram_message_id, int(settings.telegram_chat_id),
+            replacement=replacement,
         )
 
     # Reason prompt ↔ vote row, scoped to the bot's chat (message ids are per chat)

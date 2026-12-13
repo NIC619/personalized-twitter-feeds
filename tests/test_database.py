@@ -530,6 +530,20 @@ class TestItemMessageChat:
         row = db.client.table.return_value.update.call_args[0][0]
         assert (row["telegram_message_id"], row["telegram_chat_id"]) == (1654, 999)
 
+    def test_replacement_keeps_delivery_time(self, db):
+        db.mark_item_sent("42", 1655, 999, replacement=True)
+        assert db.client.table.return_value.update.call_args[0][0] == {
+            "telegram_message_id": 1655, "telegram_chat_id": 999,
+        }
+
+    @pytest.mark.parametrize("cast_on,message_id,deleted", [
+        (7, 7, True), (None, 7, True), (8, 7, False), (8, None, True),
+    ])
+    def test_retraction_only_takes_the_vote_of_its_message(self, db, cast_on, message_id, deleted):
+        with patch.object(db, "_latest_vote", return_value={"id": 1, "telegram_message_id": cast_on}):
+            assert db.delete_latest_vote("42", message_id) is deleted
+        assert db.client.table.return_value.delete.called is deleted
+
     def test_lookup_is_scoped_to_chat(self, db):
         by_id = db.client.table.return_value.select.return_value.eq
         by_chat = by_id.return_value.eq

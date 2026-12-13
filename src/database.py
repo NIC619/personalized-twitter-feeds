@@ -208,16 +208,19 @@ class DatabaseClient:
             scored.update(row["item_id"] for row in result.data or [])
         return scored
 
-    def mark_item_sent(self, item_id: str, telegram_message_id: int, chat_id: int) -> None:
-        """Mark an item as sent to Telegram, as this message of this chat."""
+    def mark_item_sent(
+        self, item_id: str, telegram_message_id: int, chat_id: int, replacement: bool = False,
+    ) -> None:
+        """Mark an item as sent to Telegram, as this message of this chat.
+
+        ``replacement``: the message stands in for an earlier one, so the
+        original delivery time stays (it places the item in its digest run,
+        which "rest are meh" goes by)."""
+        values = {"telegram_message_id": telegram_message_id, "telegram_chat_id": chat_id}
+        if not replacement:
+            values["sent_to_telegram"] = _now()
         try:
-            self.client.table("items").update(
-                {
-                    "sent_to_telegram": _now(),
-                    "telegram_message_id": telegram_message_id,
-                    "telegram_chat_id": chat_id,
-                }
-            ).eq("item_id", item_id).execute()
+            self.client.table("items").update(values).eq("item_id", item_id).execute()
             logger.info(f"Marked item {item_id} as sent")
         except Exception as e:
             logger.error(f"Error marking item as sent: {e}")
@@ -300,9 +303,13 @@ class DatabaseClient:
             raise
 
     def _latest_vote_id(self, item_id: str) -> Optional[int]:
+        latest = self._latest_vote(item_id)
+        return latest["id"] if latest else None
+
+    def _latest_vote(self, item_id: str) -> Optional[dict]:
         sig = (
             self.client.table("signals")
-            .select("id")
+            .select("id,telegram_message_id")
             .eq("item_id", item_id)
             .eq("kind", "vote")
             .order("created_at", desc=True)
@@ -310,7 +317,7 @@ class DatabaseClient:
             .limit(1)
             .execute()
         )
-        return sig.data[0]["id"] if sig.data else None
+        return sig.data[0] if sig.data else None
 
     def update_latest_vote_reason(
         self,
@@ -410,13 +417,21 @@ class DatabaseClient:
             logger.error(f"Error updating vote reason: {e}")
             raise
 
-    def delete_latest_vote(self, item_id: str) -> None:
-        """Remove the most recent vote on an item (reaction retracted)."""
+    def delete_latest_vote(self, item_id: str, message_id: Optional[int] = None) -> bool:
+        """Remove the most recent vote on an item (reaction retracted).
+
+        With ``message_id``, only if that vote was cast on this message (or
+        its row names none): a vote cast since on another message stays.
+        Returns False if it was kept for that reason."""
         try:
-            vote_id = self._latest_vote_id(item_id)
-            if vote_id is not None:
-                self.client.table("signals").delete().eq("id", vote_id).execute()
+            latest = self._latest_vote(item_id)
+            if latest is not None:
+                cast_on = latest.get("telegram_message_id")
+                if message_id is not None and cast_on is not None and cast_on != message_id:
+                    return False
+                self.client.table("signals").delete().eq("id", latest["id"]).execute()
                 logger.info(f"Deleted latest vote for item {item_id}")
+            return True
         except Exception as e:
             logger.error(f"Error deleting vote: {e}")
             raise
