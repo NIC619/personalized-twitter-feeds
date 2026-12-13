@@ -41,6 +41,21 @@ class TestGroupSignals:
         assert [e["text"] for e in g["skip"]] == ["passed"]
         assert [e["text"] for e in g["down"]] == ["rejected"]
 
+    def test_only_latest_vote_per_item_counts_but_all_notes_stay(self):
+        rows = [  # newest first, as get_signals_for_profile returns them
+            dict(_row("note", reason="second"), item_id="A"),
+            dict(_row("vote", "up", text="A"), item_id="A"),
+            dict(_row("vote", "down", text="B"), item_id="B"),
+            dict(_row("note", reason="first"), item_id="A"),
+            dict(_row("vote", "skip", text="A"), item_id="A"),
+            dict(_row("vote", "up", text="A"), item_id="A"),
+        ]
+        g = group_signals(rows)["ethereum-protocol"]
+        assert [e["text"] for e in g["up"]] == ["A"]
+        assert [e["text"] for e in g["down"]] == ["B"]
+        assert g["skip"] == []
+        assert [e["reason"] for e in g["notes"]] == ["second", "first"]
+
     def test_title_and_text_joined(self):
         row = _row("vote", "up")
         row["items"]["title"] = "Title"

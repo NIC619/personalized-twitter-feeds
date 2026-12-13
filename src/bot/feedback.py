@@ -196,7 +196,8 @@ class FeedbackMixin:
         elif data.startswith("meh:"):
             await self._handle_meh(query, data)
 
-        # Quoted tweet: "qt:{quoted_item_id}" → post it with its own vote keyboard
+        # Quoted / parent tweet: "qt:{item_id}" → point at its message if it
+        # was already sent, else post it with its own vote keyboard
         elif data.startswith("qt:"):
             _, _, quoted_id = data.partition(":")
             await self._send_quoted_tweet(quoted_id)
@@ -292,7 +293,8 @@ class FeedbackMixin:
     ) -> dict:
         """``{"quoted_id": ..., "parent_id": ...}`` for ``item_id``, so a
         re-rendered keyboard keeps its quoted / parent rows. Memory first;
-        after a restart, the stored item behind the message."""
+        after a restart, the stored item behind the message. Adds the
+        buttons' ``*_label`` when they name a position in the digest."""
         quoted_id = self._quoted_items.get(item_id)
         parent_id = self._parent_items.get(item_id)
         if message_id is None and query is not None:
@@ -309,11 +311,27 @@ class FeedbackMixin:
                 item = None
             if item and item.get("item_id") == item_id:
                 quoted_id, parent_id = self._remember_links(item)
-        return {"quoted_id": quoted_id, "parent_id": parent_id}
+        links = {"quoted_id": quoted_id, "parent_id": parent_id}
+        labels = self._link_labels.get(message_id)
+        if labels is None and query is not None:
+            # Restarted since it was sent: the tapped message still shows them
+            labels = {}
+            for row in getattr(query.message.reply_markup, "inline_keyboard", None) or []:
+                for button in row:
+                    if quoted_id and button.callback_data == f"qt:{quoted_id}":
+                        labels["quoted_label"] = button.text
+                    elif parent_id and button.callback_data == f"qt:{parent_id}":
+                        labels["parent_label"] = button.text
+        return {**links, **(labels or {})}
 
     async def _send_quoted_tweet(self, quoted_id: str) -> bool:
-        """Fetch (and store) the quoted tweet, then post it with the normal
-        vote keyboard so it can be voted on in its own right."""
+        """Bring up a quoted / parent tweet so it can be voted on in its own
+        right: a reply pointing at its message if it was already sent, else
+        (fetched and stored) the tweet itself with the normal vote keyboard."""
+        upcoming = self._digest_pending.get(quoted_id)
+        if upcoming:
+            await self._notify(f"That tweet is coming up as #{upcoming} in this digest.")
+            return True
         if not self.like_tweet_callback:
             await self._notify("Tweet lookup not available.")
             return False
@@ -327,6 +345,9 @@ class FeedbackMixin:
             await self._notify(f"Tweet {quoted_id} not found.")
             return False
         self._tweet_authors[quoted_id] = tweet.get("author_username")
+        pointed = await self._point_to_sent(quoted_id, tweet)
+        if pointed is not None:
+            return pointed
         nested_quoted, nested_parent = self._remember_links(tweet)
         try:
             sent = await self.application.bot.send_message(
@@ -342,15 +363,53 @@ class FeedbackMixin:
         except Exception as e:
             logger.error(f"Error sending quoted tweet {quoted_id}: {e}")
             return False
-        # items.telegram_message_id holds ONE message per item. If this tweet
-        # was already delivered (DB row carries a message id), keep that
-        # mapping and remember the new copy in memory only, so reactions and
-        # notes on the earlier message keep resolving after a restart.
-        if tweet.get("telegram_message_id"):
-            self._message_items[sent.message_id] = quoted_id
-        else:
-            await self._remember_sent(quoted_id, sent.message_id)
+        # items.telegram_message_id holds ONE message per item. Any earlier
+        # one is gone (or in another chat) by now, so this becomes it.
+        await self._remember_sent(quoted_id, sent.message_id)
         return True
+
+    async def _point_to_sent(self, item_id: str, item: dict) -> Optional[bool]:
+        """Reply "already here" to the message ``item`` was sent as, so
+        tapping the reply's header jumps to it and its vote buttons.
+
+        Returns True if it was posted, False if Telegram could not be reached
+        (nothing is known about the message, so no copy should follow), None
+        if there is no message left to point at.
+        """
+        # This process's own sends first: the row may not carry them yet.
+        candidates = sorted(
+            (
+                mid for mid, sent_item in self._message_items.items()
+                if sent_item == item_id and mid not in self._pointer_messages
+            ),
+            reverse=True,
+        )
+        stored = item.get("telegram_message_id")
+        # Message ids are per chat: one from another chat names a stranger here.
+        if (
+            stored and stored not in candidates
+            and str(item.get("telegram_chat_id")) == str(self.chat_id)
+        ):
+            candidates.append(stored)
+        for message_id in candidates:
+            try:
+                pointer = await self.application.bot.send_message(
+                    chat_id=self.chat_id,
+                    text="👆 Already here. Tap the quoted message above to jump to it.",
+                    reply_to_message_id=message_id,
+                )
+            except telegram.error.BadRequest as e:
+                logger.info(f"Message {message_id} of {item_id} can't be replied to: {e}")
+                self._message_items.pop(message_id, None)
+                continue
+            except Exception as e:
+                logger.error(f"Error pointing at {item_id} (message {message_id}): {e}")
+                return False
+            # A reaction or a typed reply to the pointer is about the tweet.
+            self._pointer_messages.add(pointer.message_id)
+            self._message_items[pointer.message_id] = item_id
+            return True
+        return None
 
     async def _notify(self, text: str) -> None:
         try:

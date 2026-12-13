@@ -24,7 +24,7 @@ from telegram.ext import (
 )
 
 from src.content import parent_item_id
-from src.feedback_flow import Vote, quoted_item_id
+from src.feedback_flow import Vote, link_position_label, quoted_item_id
 from src.webhook_server import WEBHOOK_PATH, make_app, webhook_secret
 from src.bot.admin import AdminMixin
 from src.bot.capture import CaptureMixin
@@ -193,6 +193,9 @@ class TelegramCurator(
         self._quoted_items: dict[str, str] = {}  # item_id → id of the tweet it quotes
         self._parent_items: dict[str, str] = {}  # item_id → id of the tweet it replies to
         self._links_known: set[str] = set()  # item_ids whose quoted/parent links were recorded
+        self._link_labels: dict[int, dict] = {}  # message_id → quoted/parent button texts naming a digest position
+        self._digest_pending: dict[str, int] = {}  # item_id → position, while its digest has yet to send it
+        self._pointer_messages: set[int] = set()  # "already here" replies: they resolve to an item but are not it
         self._rejected_chats: set[str] = set()  # foreign chats already logged once
         logger.info("Telegram bot initialized")
 
@@ -436,6 +439,7 @@ class TelegramCurator(
         tweet: dict,
         position: Optional[tuple[int, int]] = None,
         hide_parent: bool = False,
+        link_labels: Optional[dict] = None,
     ) -> Optional[int]:
         """Send a formatted tweet message with feedback buttons.
 
@@ -449,6 +453,10 @@ class TelegramCurator(
                 - metrics: Dict with likes, retweets, replies
                 - filter_score: Claude's score
                 - filter_reason: Reason for score
+            position: (index, total) in the digest
+            hide_parent: Leave out the quoted parent (it is in the same group)
+            link_labels: ``quoted_label`` / ``parent_label`` button texts, for
+                tweets that are in the same digest
 
         Returns:
             Telegram message ID or None if failed
@@ -468,7 +476,7 @@ class TelegramCurator(
         quoted_id, parent_id = self._remember_links(tweet)
         keyboard = self._make_tweet_buttons(
             tweet["item_id"], tweet["author_username"],
-            quoted_id=quoted_id, parent_id=parent_id,
+            quoted_id=quoted_id, parent_id=parent_id, **(link_labels or {}),
         )
 
         try:
@@ -480,6 +488,8 @@ class TelegramCurator(
                 disable_web_page_preview=True,
             )
             self._message_items[sent_message.message_id] = tweet["item_id"]
+            if link_labels:
+                self._link_labels[sent_message.message_id] = link_labels
             logger.info(f"Sent tweet {tweet['item_id']} to Telegram")
             return sent_message.message_id
         except Exception as e:
@@ -518,34 +528,59 @@ class TelegramCurator(
 
         results: list[tuple[dict, Optional[int]]] = []
         flat_index = 0
+        flat = [t for group in tweet_groups for t in group]
+        positions = {t["item_id"]: i for i, t in enumerate(flat, 1)}
+        self._digest_pending.update(positions)
 
-        for group in tweet_groups:
-            # Thread / conversation header for multi-tweet groups
-            if len(group) > 1:
-                await self._send_header(self._group_header(group))
-                await asyncio.sleep(delay_seconds)
-
-            group_ids = {t["item_id"] for t in group}
-            for tweet in group:
-                flat_index += 1
-                message_id = await self._send_item(
-                    tweet, position=(flat_index, total_tweets),
-                    hide_parent=parent_item_id(tweet) in group_ids,
-                )
-                results.append((tweet, message_id))
-                if message_id and on_sent:
-                    try:
-                        await on_sent(tweet, message_id)
-                    except Exception as e:
-                        logger.warning(f"Recording delivery of {tweet['item_id']} failed: {e}")
-
-                # Rate limit between tweets
-                if flat_index < total_tweets:
+        try:
+            for group in tweet_groups:
+                # Thread / conversation header for multi-tweet groups
+                if len(group) > 1:
+                    await self._send_header(self._group_header(group))
                     await asyncio.sleep(delay_seconds)
+
+                group_ids = {t["item_id"] for t in group}
+                for tweet in group:
+                    flat_index += 1
+                    message_id = await self._send_item(
+                        tweet, position=(flat_index, total_tweets),
+                        hide_parent=parent_item_id(tweet) in group_ids,
+                        link_labels=self._digest_link_labels(tweet, flat_index, positions),
+                    )
+                    self._digest_pending.pop(tweet["item_id"], None)
+                    if not message_id:
+                        # Not in the chat: later items must not point at it
+                        positions.pop(tweet["item_id"], None)
+                    results.append((tweet, message_id))
+                    if message_id and on_sent:
+                        try:
+                            await on_sent(tweet, message_id)
+                        except Exception as e:
+                            logger.warning(f"Recording delivery of {tweet['item_id']} failed: {e}")
+
+                    # Rate limit between tweets
+                    if flat_index < total_tweets:
+                        await asyncio.sleep(delay_seconds)
+        finally:
+            for tweet in flat:
+                self._digest_pending.pop(tweet["item_id"], None)
 
         sent_count = sum(1 for _, mid in results if mid)
         logger.info(f"Sent {sent_count} tweets in daily digest")
         return results
+
+    @staticmethod
+    def _digest_link_labels(tweet: dict, own: int, positions: dict[str, int]) -> dict:
+        """Button texts for the quoted / parent tweets of ``tweet`` (item
+        number ``own``) that are in the same digest; {} when none is."""
+        labels = {}
+        for kind, linked_id in (
+            ("quoted", quoted_item_id(tweet)), ("parent", parent_item_id(tweet)),
+        ):
+            target = positions.get(linked_id) if linked_id else None
+            if target and target != own:
+                labels[f"{kind}_label"] = link_position_label(kind, target, own)
+        return labels
 
     async def _send_header(self, text: str) -> None:
         try:
