@@ -98,7 +98,8 @@ class TelegramCurator(
         Args:
             bot_token: Telegram bot token from BotFather
             chat_id: Target chat ID to send messages to
-            feedback_callback: Async callback function(item_id, vote, message_id)
+            feedback_callback: Async callback function(item_id, vote, message_id);
+                replace=True also deletes the item's previous vote once this one is saved
             favorite_author_callback: Async callback function(username) → state string
             mute_author_callback: Async callback function(username) → state string
             unstar_author_callback: Async callback function(username) → True if the author was starred
@@ -123,9 +124,9 @@ class TelegramCurator(
                 vote=None, strength=None, message_id=None) → bool. signal_id names
                 the exact vote row; otherwise the latest vote must match the rest.
                 True if that vote got the reason
-            retract_vote_callback: Async function(item_id, message_id=None) → bool (reaction
-                removed or changed); with message_id, only a latest vote cast on that
-                message is removed, and False means another one was kept
+            retract_vote_callback: Async function(item_id, message_id) → {"removed": n,
+                "latest": vote row or None}; takes back the vote a reaction on that
+                message cast, and says which vote counts now
             note_callback: Async function(item_id, text, telegram_message_id) → None
             open_callback: Async function(item_id) → destination URL or None; records the open
             lookup_message_callback: Async function(telegram_message_id) → item dict or None
@@ -204,10 +205,10 @@ class TelegramCurator(
         self._quoted_items: dict[str, str] = {}  # item_id → id of the tweet it quotes
         self._parent_items: dict[str, str] = {}  # item_id → id of the tweet it replies to
         self._links_known: set[str] = set()  # item_ids whose quoted/parent links were recorded
-        self._link_labels: dict[int, dict[str, str]] = {}  # message_id → {linked item_id: its button's text}
+        self._link_labels: dict[int, dict[str, str]] = {}  # message_id → quoted_label / parent_label naming a digest position
         self._digest_runs: list[DigestRun] = []  # digests being sent right now
         self._pointer_messages: dict[int, int] = {}  # "already here" reply → the item message it points at
-        self._vote_messages: dict[str, int] = {}  # item_id → message its latest vote was cast on
+        self._vote_origins: dict[str, tuple[str, int]] = {}  # item_id → (source, message_id) of its latest vote
         self._rejected_chats: set[str] = set()  # foreign chats already logged once
         logger.info("Telegram bot initialized")
 
@@ -467,7 +468,7 @@ class TelegramCurator(
                 - filter_reason: Reason for score
             position: (index, total) in the digest
             hide_parent: Leave out the quoted parent (it is in the same group)
-            link_labels: {item_id: button text} for the quoted / parent
+            link_labels: ``quoted_label`` / ``parent_label`` button texts, for
                 tweets that are in the same digest
 
         Returns:
@@ -488,9 +489,7 @@ class TelegramCurator(
         quoted_id, parent_id = self._remember_links(tweet)
         keyboard = self._make_tweet_buttons(
             tweet["item_id"], tweet["author_username"],
-            quoted_id=quoted_id, parent_id=parent_id,
-            quoted_label=(link_labels or {}).get(quoted_id),
-            parent_label=(link_labels or {}).get(parent_id),
+            quoted_id=quoted_id, parent_id=parent_id, **(link_labels or {}),
         )
 
         try:
@@ -597,7 +596,7 @@ class TelegramCurator(
         ):
             target = positions.get(linked_id) if linked_id else None
             if target and target != own:
-                labels[linked_id] = link_position_label(kind, target, own)
+                labels[f"{kind}_label"] = link_position_label(kind, target, own)
         return labels
 
     async def _send_header(self, text: str) -> None:

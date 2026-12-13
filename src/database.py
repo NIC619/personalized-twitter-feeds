@@ -303,13 +303,14 @@ class DatabaseClient:
             raise
 
     def _latest_vote_id(self, item_id: str) -> Optional[int]:
-        latest = self._latest_vote(item_id)
+        latest = self.latest_vote(item_id)
         return latest["id"] if latest else None
 
-    def _latest_vote(self, item_id: str) -> Optional[dict]:
+    def latest_vote(self, item_id: str) -> Optional[dict]:
+        """The vote row that counts for an item, or None."""
         sig = (
             self.client.table("signals")
-            .select("id,telegram_message_id")
+            .select("id,value,strength,source,telegram_message_id")
             .eq("item_id", item_id)
             .eq("kind", "vote")
             .order("created_at", desc=True)
@@ -417,24 +418,29 @@ class DatabaseClient:
             logger.error(f"Error updating vote reason: {e}")
             raise
 
-    def delete_latest_vote(self, item_id: str, message_id: Optional[int] = None) -> bool:
-        """Remove the most recent vote on an item (reaction retracted).
+    def delete_vote(self, signal_id: int) -> None:
+        """Remove one vote row."""
+        self.client.table("signals").delete().eq("id", signal_id).eq("kind", "vote").execute()
 
-        With ``message_id``, only if that vote was cast on this message (or
-        its row names none): a vote cast since on another message stays.
-        Returns False if it was kept for that reason."""
-        try:
-            latest = self._latest_vote(item_id)
-            if latest is not None:
-                cast_on = latest.get("telegram_message_id")
-                if message_id is not None and cast_on is not None and cast_on != message_id:
-                    return False
-                self.client.table("signals").delete().eq("id", latest["id"]).execute()
-                logger.info(f"Deleted latest vote for item {item_id}")
-            return True
-        except Exception as e:
-            logger.error(f"Error deleting vote: {e}")
-            raise
+    def retract_reaction(self, item_id: str, message_id: int) -> dict:
+        """Remove the vote an emoji reaction on this message cast, and only
+        that: button votes and reactions on other messages stay. Errors
+        propagate: a failed delete is not "taken back".
+
+        Returns:
+            {"removed": rows deleted, "latest": the vote row that counts now, or None}
+        """
+        result = (
+            self.client.table("signals").delete()
+            .eq("item_id", item_id)
+            .eq("kind", "vote")
+            .eq("source", "reaction")
+            .eq("telegram_message_id", message_id)
+            .execute()
+        )
+        removed = len(result.data or [])
+        logger.info(f"Reaction retracted for item {item_id}: {removed} vote(s) deleted")
+        return {"removed": removed, "latest": self.latest_vote(item_id)}
 
     def get_recent_reasons(self, item_ids: list[str], limit: int = 20) -> list[dict]:
         """Confirmed reasons on the given items (for proposing new reasons)."""

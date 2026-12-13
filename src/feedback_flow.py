@@ -32,6 +32,7 @@ DOWN_LABEL = "👎"
 SKIP_LABEL = "😐"
 QUOTED_LABEL = "💬 Vote quoted tweet"
 PARENT_LABEL = "↩️ Vote parent tweet"
+ALREADY_HERE = "👆 Already here. Tap the quoted message above to jump to it."
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,12 @@ def link_position_label(kind: str, target: int, own: int) -> str:
     "quoted" or "parent"."""
     name = "💬 Quoted" if kind == "quoted" else "↩️ Parent"
     return f"{name} tweet is #{target} {'above' if target < own else 'below'}"
+
+
+def link_label_key(text: str) -> str:
+    """Which :func:`vote_buttons` argument a ``qt:`` button's text belongs to
+    (both rows can carry the same callback, so only the text tells)."""
+    return "quoted_label" if text.startswith("💬") else "parent_label"
 
 
 def vote_buttons(

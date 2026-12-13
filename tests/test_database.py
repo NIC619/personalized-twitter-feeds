@@ -536,13 +536,16 @@ class TestItemMessageChat:
             "telegram_message_id": 1655, "telegram_chat_id": 999,
         }
 
-    @pytest.mark.parametrize("cast_on,message_id,deleted", [
-        (7, 7, True), (None, 7, True), (8, 7, False), (8, None, True),
-    ])
-    def test_retraction_only_takes_the_vote_of_its_message(self, db, cast_on, message_id, deleted):
-        with patch.object(db, "_latest_vote", return_value={"id": 1, "telegram_message_id": cast_on}):
-            assert db.delete_latest_vote("42", message_id) is deleted
-        assert db.client.table.return_value.delete.called is deleted
+    def test_retract_reaction_deletes_only_that_reactions_vote(self, db):
+        q = db.client.table.return_value.delete.return_value
+        q.eq.return_value = q
+        q.execute.return_value = MagicMock(data=[{"id": 1}])
+        latest = {"id": 2, "value": "up"}
+        with patch.object(db, "latest_vote", return_value=latest):
+            assert db.retract_reaction("42", 7) == {"removed": 1, "latest": latest}
+        assert [c.args for c in q.eq.call_args_list] == [
+            ("item_id", "42"), ("kind", "vote"), ("source", "reaction"), ("telegram_message_id", 7),
+        ]
 
     def test_lookup_is_scoped_to_chat(self, db):
         by_id = db.client.table.return_value.select.return_value.eq

@@ -186,12 +186,12 @@ def init_components(settings, num_tweets=None, hours=None):
     # Create feedback callback
     async def on_feedback(
         item_id: str, vote: str, telegram_message_id: int, notes: str = None,
-        strength: int = 1, source: str = "button",
+        strength: int = 1, source: str = "button", replace: bool = False,
     ) -> int | None:
         return await feedback_handler(
             db, item_id, vote, telegram_message_id,
             notes=notes, embedding_manager=embedding_manager,
-            strength=strength, source=source,
+            strength=strength, source=source, replace=replace,
         )
 
     # Model-proposed reason for a vote (runs blocking calls in a thread)
@@ -236,8 +236,8 @@ def init_components(settings, num_tweets=None, hours=None):
             expect_vote=vote, expect_strength=strength, expect_message_id=message_id,
         )
 
-    async def on_retract_vote(item_id: str, message_id: int | None = None) -> bool:
-        return await asyncio.to_thread(db.delete_latest_vote, item_id, message_id)
+    async def on_retract_vote(item_id: str, message_id: int) -> dict:
+        return await asyncio.to_thread(db.retract_reaction, item_id, message_id)
 
     async def on_note(item_id: str, text: str, telegram_message_id: int) -> None:
         await asyncio.to_thread(

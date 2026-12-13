@@ -29,12 +29,14 @@ from src.content import (
     is_blog_content, is_http_url, is_tweet_url, is_twitter_profile_url, parent_item_id,
 )
 from src.feedback_flow import (
+    ALREADY_HERE,
     PROMPT_LOST,
     PROMPT_OUTDATED,
     VOTE_CHANGED,
     VOTE_GONE,
     VOTE_UNSAVED,
     Vote,
+    link_label_key,
     parse_reason_callback,
     parse_reason_prompt,
     parse_vote_callback,
@@ -229,7 +231,7 @@ class FeedbackMixin:
                 return
             await self._cancel_vote(item_id, restore_keyboard=False)
             self._item_votes.pop(item_id, None)
-            self._vote_messages.pop(item_id, None)
+            self._vote_origins.pop(item_id, None)
             username = self._tweet_authors.get(item_id)
             await self._set_keyboard(
                 query.message.message_id,
@@ -327,10 +329,9 @@ class FeedbackMixin:
                 quoted_id, parent_id = self._remember_links(item)
         if query is not None:
             self._keep_labels(query)
-        labels = self._link_labels.get(message_id, {})
         return {
             "quoted_id": quoted_id, "parent_id": parent_id,
-            "quoted_label": labels.get(quoted_id), "parent_label": labels.get(parent_id),
+            **self._link_labels.get(message_id, {}),
         }
 
     def _keep_labels(self, query) -> None:
@@ -340,7 +341,7 @@ class FeedbackMixin:
         if message.message_id in self._link_labels:
             return
         labels = {
-            button.callback_data.partition(":")[2]: button.text
+            link_label_key(button.text): button.text
             for row in getattr(message.reply_markup, "inline_keyboard", None) or []
             for button in row
             if (button.callback_data or "").startswith("qt:")
@@ -354,25 +355,9 @@ class FeedbackMixin:
         """Bring up a quoted / parent tweet so it can be voted on in its own
         right: a reply pointing at its message if it was already sent, else
         (fetched and stored) the tweet itself with the normal vote keyboard."""
-        # This process's own sends first: they need no lookup, and the row may
-        # not carry them yet.
-        pointed = await self._point_to_sent(quoted_id, sorted(
-            (
-                mid for mid, sent_item in self._message_items.items()
-                if sent_item == quoted_id and mid not in self._pointer_messages
-            ),
-            reverse=True,
-        ))
-        if pointed is not None:
-            return pointed
-        runs = [r for r in self._digest_runs if quoted_id in r.pending]
-        if runs:
-            own = next((r for r in runs if tapped_message_id in r.messages), None)
-            await self._notify(
-                f"That tweet is coming up as #{own.pending[quoted_id]} in this digest."
-                if own else "That tweet is coming up in a digest that is still being sent."
-            )
-            return True
+        here = await self._point_to_known(quoted_id, tapped_message_id)
+        if here is not None:
+            return here
         if not self.like_tweet_callback:
             await self._notify("Tweet lookup not available.")
             return False
@@ -392,6 +377,10 @@ class FeedbackMixin:
             pointed = await self._point_to_sent(quoted_id, [stored])
             if pointed is not None:
                 return pointed
+        # A digest may have sent (or queued) it during the lookup
+        here = await self._point_to_known(quoted_id, tapped_message_id)
+        if here is not None:
+            return here
         nested_quoted, nested_parent = self._remember_links(tweet)
         try:
             sent = await self.application.bot.send_message(
@@ -414,6 +403,30 @@ class FeedbackMixin:
         )
         return True
 
+    async def _point_to_known(
+        self, quoted_id: str, tapped_message_id: Optional[int],
+    ) -> Optional[bool]:
+        """What this process knows without a lookup: the tweet's message if it
+        was sent, or that a running digest is about to send it. None if neither."""
+        pointed = await self._point_to_sent(quoted_id, sorted(
+            (
+                mid for mid, sent_item in self._message_items.items()
+                if sent_item == quoted_id and mid not in self._pointer_messages
+            ),
+            reverse=True,
+        ))
+        if pointed is not None:
+            return pointed
+        runs = [r for r in self._digest_runs if quoted_id in r.pending]
+        if runs:
+            own = next((r for r in runs if tapped_message_id in r.messages), None)
+            await self._notify(
+                f"That tweet is coming up as #{own.pending[quoted_id]} in this digest."
+                if own else "That tweet is coming up in a digest that is still being sent."
+            )
+            return True
+        return None
+
     async def _point_to_sent(self, item_id: str, candidates: list[int]) -> Optional[bool]:
         """Reply "already here" to the first of ``candidates`` (messages the
         item was sent as) that still exists, so tapping the reply's header
@@ -427,7 +440,7 @@ class FeedbackMixin:
             try:
                 pointer = await self.application.bot.send_message(
                     chat_id=self.chat_id,
-                    text="👆 Already here. Tap the quoted message above to jump to it.",
+                    text=ALREADY_HERE,
                     reply_to_message_id=message_id,
                 )
             except Exception as e:
@@ -511,13 +524,23 @@ class FeedbackMixin:
         grace: bool,
         query=None,
         reason: Optional[str] = None,
+        replaces: Optional[Vote] = None,
     ) -> None:
         """Register a vote: show it, save it (after an undo grace period for
         buttons), then ask the model to propose a reason unless ``reason``
-        was given by the user."""
+        was given by the user. ``replaces`` is the vote a changed reaction
+        takes the place of: it is deleted once this one is saved, and shown
+        again if the save fails."""
+        pending = self._pending_feedback.get(item_id)
+        unsaved = bool(pending) and not pending.get("writing")
+        fallback = replaces and (
+            replaces, self._vote_origins.get(item_id, ("reaction", message_id)),
+        )
         await self._cancel_vote(item_id, restore_keyboard=False)
+        if unsaved or (pending and item_id not in self._item_votes):
+            fallback = None  # the earlier vote never reached the database
         self._item_votes[item_id] = vote
-        self._vote_messages[item_id] = message_id
+        self._vote_origins[item_id] = (source, message_id)
         self._message_items[message_id] = item_id
         if query is not None:
             self._keep_labels(query)  # the edit below takes them off the message
@@ -551,6 +574,7 @@ class FeedbackMixin:
                         notes=notes,
                         strength=vote.strength,
                         source=source,
+                        **({"replace": True} if replaces else {}),
                     )
                     logger.info(
                         f"Feedback recorded: item={item_id}, vote={vote.vote}, "
@@ -577,7 +601,7 @@ class FeedbackMixin:
                 )
             self._pending_feedback.pop(item_id, None)
             if write_failed:
-                await self._vote_failed(item_id, message_id, generation)
+                await self._vote_failed(item_id, message_id, generation, fallback)
             elif grace:
                 # Only if this vote is still the current one when the edit is
                 # sent: a newer vote's keyboard must not be overwritten.
@@ -600,24 +624,34 @@ class FeedbackMixin:
         # handler so an Undo tapped meanwhile is processed in time.
         self._background(self._propose_reason(item_id, vote, message_id, generation))
 
-    async def _vote_failed(self, item_id: str, message_id: int, generation: int) -> None:
+    async def _vote_failed(
+        self, item_id: str, message_id: int, generation: int,
+        fallback: Optional[tuple[Vote, tuple[str, int]]] = None,
+    ) -> None:
         """The vote insert failed: forget the vote, drop its reason prompt,
-        give the vote buttons back and say so."""
+        give the vote buttons back and say so. With ``fallback`` (vote,
+        origin), that earlier saved vote still counts and is shown instead."""
         if self._vote_generation.get(item_id) != generation:
             return  # a newer vote already took over
-        self._item_votes.pop(item_id, None)
-        self._vote_messages.pop(item_id, None)
+        if fallback:
+            self._item_votes[item_id], self._vote_origins[item_id] = fallback
+        else:
+            self._item_votes.pop(item_id, None)
+            self._vote_origins.pop(item_id, None)
         await self._remove_reason_prompt(item_id)
         links = await self._links_for(item_id, message_id=message_id)
         await self._set_keyboard(
             message_id,
-            self._make_tweet_buttons(item_id, self._tweet_authors.get(item_id), **links),
+            self._current_keyboard(item_id, self._tweet_authors.get(item_id), **links),
             item_id=item_id, generation=generation,
         )
         try:
             await self.application.bot.send_message(
                 chat_id=self.chat_id,
-                text="⚠️ Couldn't save that vote. Please vote again.",
+                text=(
+                    f"⚠️ Couldn't save that vote. Your earlier {vote_label(fallback[0])} still counts."
+                    if fallback else "⚠️ Couldn't save that vote. Please vote again."
+                ),
                 reply_to_message_id=message_id,
             )
         except Exception as e:
@@ -1105,45 +1139,59 @@ class FeedbackMixin:
         if not item_id:
             return
         vote, retracted = vote_from_reactions(mr.new_reaction, mr.old_reaction)
-        voted_on = self._vote_messages.get(item_id)
-        if retracted and voted_on is not None and voted_on != mr.message_id:
-            logger.info(f"Reaction removed, but {item_id} was voted on elsewhere since: vote kept")
+        before = vote_from_reaction_set(mr.old_reaction)
+        if vote == before:
+            return  # e.g. an unrelated emoji next to a 👍 that was there already
+        if retracted:
+            await self._retract_reaction(item_id, mr.message_id)
             return
         # After a restart the in-memory vote is gone; Telegram's old_reaction
         # still tells us what the previous reaction-vote was.
-        previous = self._item_votes.get(item_id) or vote_from_reaction_set(mr.old_reaction)
-
-        if retracted or (vote and previous and previous != vote):
-            await self._cancel_vote(item_id, restore_keyboard=False)
-            if self.retract_vote_callback and (retracted or previous):
-                try:
-                    # A removal takes back only a vote cast on this message;
-                    # a changed reaction replaces whatever vote is latest.
-                    removed = await self.retract_vote_callback(
-                        item_id, **({"message_id": mr.message_id} if retracted else {}),
-                    )
-                    if removed is False:
-                        logger.info(f"Reaction removed, but {item_id} has a newer vote: kept")
-                        return
-                except Exception as e:
-                    logger.error(f"Error retracting vote for {item_id}: {e}")
-            self._item_votes.pop(item_id, None)
-            self._vote_messages.pop(item_id, None)
-            if retracted:
-                await self._set_keyboard(
-                    mr.message_id,
-                    self._make_tweet_buttons(
-                        item_id, self._tweet_authors.get(item_id),
-                        **await self._links_for(item_id, message_id=mr.message_id),
-                    ),
-                )
-                logger.info(f"Reaction removed → vote retracted: item={item_id}")
-                return
-
-        if vote and vote != previous:
+        previous = self._item_votes.get(item_id) or before
+        if vote != previous:
             await self._record_vote(
-                item_id, vote, mr.message_id, source="reaction", grace=False,
+                item_id, vote, mr.message_id, source="reaction", grace=False, replaces=previous,
             )
+
+    async def _retract_reaction(self, item_id: str, message_id: int) -> None:
+        """A vote reaction was removed from ``message_id``: take back the vote
+        it cast, and only that one, then show whichever vote counts now."""
+        pending = self._pending_feedback.get(item_id)
+        if pending and pending.get("writing"):
+            # Let it land, so the vote read back below is the latest
+            await self._await_vote_write(pending["task"])
+        result: dict = {}
+        if self.retract_vote_callback:
+            try:
+                result = await self.retract_vote_callback(item_id, message_id)
+            except Exception as e:
+                logger.error(f"Error retracting vote for {item_id}: {e}")
+                await self._notify(
+                    "⚠️ Couldn't confirm that vote was taken back. "
+                    "Add the reaction and remove it again to retry."
+                )
+                return
+        if item_id in self._pending_feedback:
+            return  # a button vote inside its undo window is what shows
+        origin = self._vote_origins.get(item_id)
+        if origin != ("reaction", message_id) and (origin or not result.get("removed")):
+            logger.info(f"Reaction removed, vote on {item_id} came from elsewhere: kept")
+            return
+        await self._cancel_vote(item_id, restore_keyboard=False)  # closes its reason prompt
+        self._vote_generation[item_id] = self._vote_generation.get(item_id, 0) + 1
+        latest = result.get("latest")
+        if latest:
+            self._item_votes[item_id] = Vote(latest["value"], latest.get("strength") or 1)
+            self._vote_origins[item_id] = (latest.get("source"), latest.get("telegram_message_id"))
+        else:
+            self._item_votes.pop(item_id, None)
+            self._vote_origins.pop(item_id, None)
+        links = await self._links_for(item_id, message_id=message_id)
+        await self._set_keyboard(
+            message_id,
+            lambda: self._current_keyboard(item_id, self._tweet_authors.get(item_id), **links),
+        )
+        logger.info(f"Reaction removed → vote retracted: item={item_id}")
 
     async def resolve_open(self, item_id: str) -> Optional[str]:
         """Used by the redirect endpoint: record the open, return the real URL."""

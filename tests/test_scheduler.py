@@ -241,6 +241,24 @@ class TestFeedbackHandler:
         mock_embedding_manager.generate_embedding.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_replace_deletes_previous_vote_only_after_insert(self):
+        db = MagicMock()
+        db.latest_vote.return_value = {"id": 5}
+        db.save_signal.return_value = {"id": 6}
+        await feedback_handler(db=db, item_id="1", vote="down", telegram_message_id=7, replace=True)
+        calls = [c[0] for c in db.method_calls]
+        assert calls == ["latest_vote", "save_signal", "delete_vote"]
+        db.delete_vote.assert_called_once_with(5)
+
+    @pytest.mark.asyncio
+    async def test_replace_keeps_previous_vote_when_insert_fails(self):
+        db = MagicMock()
+        db.save_signal.side_effect = RuntimeError("db down")
+        with pytest.raises(RuntimeError):
+            await feedback_handler(db=db, item_id="1", vote="down", telegram_message_id=7, replace=True)
+        db.delete_vote.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_embeds_item_on_feedback(self, mock_embedding_manager):
         db = MagicMock()
         db.has_embedding.return_value = False
