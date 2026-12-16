@@ -179,6 +179,8 @@ def run(args) -> int:
         from src.claude_filter import ClaudeFilter
         claude = ClaudeFilter(api_key=settings.anthropic_api_key, model=settings.claude_model)
         claude.filter_tweets(new_items, threshold=0)
+        for it in new_items:
+            it["filtered"] = False  # already voted on: never due for delivery
 
     imported_at = datetime.now(timezone.utc).isoformat()
     for i in range(0, len(new_items), 200):

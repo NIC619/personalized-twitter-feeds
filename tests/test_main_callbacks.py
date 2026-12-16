@@ -97,3 +97,23 @@ async def test_own_tracking_link_resolves_to_its_item():
     assert await kwargs["capture_url_callback"]("https://bot.example/r/gone") is None
     db.get_item_by_url.assert_not_called()
     db.save_items.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_captured_items_are_scored_against_the_real_threshold():
+    """``filtered`` marks an item for --resend-unsent, so it must mean "passed"."""
+    claude_filter = MagicMock()
+    with patch.object(main, "ClaudeFilter", return_value=claude_filter), patch.multiple(
+        main, **{n: MagicMock() for n in (
+            "TwitterClient", "DatabaseClient", "EmbeddingManager", "attach_db_error_handler",
+            "BlogFetcher", "FeedFetcher", "MailboxFetcher", "NewsletterProcessor",
+            "TelegramCurator", "DailyCurator",
+        )}
+    ):
+        settings = MagicMock(
+            redirect_base_url=None, development_mode=True, filter_threshold=55, rag_enabled=False,
+        )
+        main.init_components(settings)
+        score = main.NewsletterProcessor.call_args[1]["score"]
+        score([{"item_id": "a"}])
+    assert claude_filter.filter_tweets.call_args[1]["threshold"] == 55

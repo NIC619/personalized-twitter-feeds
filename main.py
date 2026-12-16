@@ -371,10 +371,12 @@ def init_components(settings, num_tweets=None, hours=None):
             return None
 
     def _score_and_save(content: list[dict]) -> list[dict]:
-        """Score items (no threshold) with their neighbours and persist them."""
+        """Score items with their neighbours and persist them all. The
+        threshold only decides the stored ``filtered`` (passed) flag, which
+        ``--resend-unsent`` goes by."""
         neighbors = _neighbors_for(content)
         claude.filter_tweets(
-            content, threshold=0, neighbors=neighbors,
+            content, threshold=settings.filter_threshold, neighbors=neighbors,
             profile=curator_profile(),
         )
         db.save_items(content)

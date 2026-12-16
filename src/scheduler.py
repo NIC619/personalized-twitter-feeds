@@ -521,7 +521,9 @@ class DailyCurator:
 
     def score_items(self, items: list[dict]) -> list[dict]:
         """Score and persist items outside the daily batch (newsletters,
-        captures): neighbours + compiled profile, no threshold."""
+        captures): neighbours + compiled profile. Returns them all; the
+        threshold only decides the stored ``filtered`` (passed) flag, which
+        ``resend_unsent`` goes by."""
         neighbors = None
         if self.rag_enabled and self.embedding_manager and self.embedding_manager.enabled:
             try:
@@ -529,7 +531,8 @@ class DailyCurator:
             except Exception as e:
                 logger.warning(f"Neighbour lookup failed: {e}")
         self.claude.filter_tweets(
-            items, threshold=0, neighbors=neighbors, profile=self.load_scoring_profile(),
+            items, threshold=self.default_threshold, neighbors=neighbors,
+            profile=self.load_scoring_profile(),
         )
         self.db.save_items(items)
         return items
