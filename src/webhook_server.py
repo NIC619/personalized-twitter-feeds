@@ -11,6 +11,7 @@ import json
 import logging
 from collections import OrderedDict
 from typing import Awaitable, Callable, Optional
+from urllib.parse import unquote, urlparse
 
 import tornado.web
 from telegram import Update
@@ -128,3 +129,26 @@ def redirect_url(base_url: Optional[str], item_id: str) -> Optional[str]:
     if not base_url:
         return None
     return f"{base_url.rstrip('/')}/r/{item_id}"
+
+
+def redirect_item_id(base_url: Optional[str], url: str) -> Optional[str]:
+    """Item id of one of our own tracking links (``redirect_url`` reversed),
+    or None for any other URL. Scheme, default port and a trailing slash are
+    ignored: copies vary."""
+    if not base_url:
+        return None
+
+    def _host(parsed) -> tuple:
+        default = {"http": 80, "https": 443}.get(parsed.scheme)
+        return parsed.hostname, None if parsed.port == default else parsed.port
+
+    try:
+        base, given = urlparse(base_url.rstrip("/")), urlparse(url)
+        same_host = _host(base) == _host(given)
+    except ValueError:  # malformed port
+        return None
+    prefix = f"{base.path}/r/"
+    if not same_host or not given.path.startswith(prefix):
+        return None
+    item_id = unquote(given.path[len(prefix):].rstrip("/"))
+    return item_id if item_id and "/" not in item_id else None

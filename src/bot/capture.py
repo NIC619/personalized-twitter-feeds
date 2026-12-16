@@ -220,7 +220,7 @@ class CaptureMixin:
             return
         self._tweet_authors[item["item_id"]] = item.get("author_username")
         if not await self._send_liked_item(
-            item["item_id"], self._format_item_message(item), vote=vote, reason=reason,
+            item["item_id"], self._format_item_message(item), vote=vote, reason=reason, stored=item,
         ):
             await self._set_status(status, "Error sending item.")
             return
@@ -361,7 +361,9 @@ class CaptureMixin:
             # Store author mapping for undo functionality
             self._tweet_authors[item_id] = tweet["author_username"]
 
-            if not await self._send_liked_item(item_id, message, vote=vote, reason=reason):
+            if not await self._send_liked_item(
+                item_id, message, vote=vote, reason=reason, stored=tweet,
+            ):
                 await update.message.reply_text(f"Error sending tweet {item_id}.")
             elif reason:
                 await update.message.reply_text(self._saved_text(vote, reason))

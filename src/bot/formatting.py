@@ -88,11 +88,22 @@ class FormattingMixin:
 
     def _format_blog_like_message(self, post: dict) -> str:
         """Format a blog post for like message (no score/reason header)."""
-        article = post.get("article") or {}
+        article = post.get("article")
+        if not article:
+            # A stored row has no ``article``; its text is "title\n\nbody"
+            text = (post.get("text") or "").strip()
+            stored_title = (post.get("title") or "").strip()
+            if not stored_title:
+                body = text if len(text) > 100 else ""
+            elif text == stored_title:
+                body = ""
+            else:
+                body = text.removeprefix(f"{stored_title}\n\n").strip()
+            article = {"title": stored_title, "body": body}
         title = self._escape_html(article.get("title") or (post.get("text") or "")[:100])
         url = post["url"]
-        source = post["author_username"]
-        author_name = post.get("author_name", source)
+        source = post.get("author_username") or "source"
+        author_name = post.get("author_name") or source
 
         message = (
             f"<b>{self._escape_html(author_name)}</b> | "
@@ -117,8 +128,8 @@ class FormattingMixin:
         """Format a blog post with score for newsletter digest."""
         article = post.get("article") or {}
         title = self._escape_html(article.get("title") or post.get("title") or (post.get("text") or "")[:100])
-        source = post["author_username"]
-        author_name = post.get("author_name", source)
+        source = post.get("author_username") or "source"
+        author_name = post.get("author_name") or source
 
         prefix = f"<b>[{position[0]}/{position[1]}]</b>\n" if position else ""
         if post.get("exploration"):

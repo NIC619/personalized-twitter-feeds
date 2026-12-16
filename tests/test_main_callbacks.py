@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import main
 
 
-def _callbacks():
+def _callbacks(redirect_base_url=None):
     """Run init_components with every component mocked; return (db, twitter, bot kwargs)."""
     names = [
         "TwitterClient", "ClaudeFilter", "DatabaseClient", "EmbeddingManager",
@@ -15,7 +15,7 @@ def _callbacks():
     ]
     with patch.multiple(main, **{n: MagicMock() for n in names}):
         settings = MagicMock()
-        settings.redirect_base_url = None
+        settings.redirect_base_url = redirect_base_url
         settings.development_mode = True
         main.init_components(settings)
         db = main.DatabaseClient.return_value
@@ -76,4 +76,24 @@ async def test_thread_fetch_not_found():
     db, twitter, kwargs = _callbacks()
     twitter.fetch_thread.return_value = None
     assert await kwargs["thread_callback"]("2") is None
+    db.save_items.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_article_id_is_never_looked_up_on_x():
+    db, twitter, kwargs = _callbacks()
+    db.get_item.return_value = None
+    assert await kwargs["like_tweet_callback"]("blog_1") is None
+    twitter.fetch_tweet.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_own_tracking_link_resolves_to_its_item():
+    db, twitter, kwargs = _callbacks("https://bot.example")
+    stored = {"item_id": "blog_1", "filter_score": 42}
+    db.get_item.side_effect = lambda i: stored if i == "blog_1" else None
+    assert await kwargs["capture_url_callback"]("https://bot.example/r/blog_1") is stored
+    # An unknown one is refused, not captured as a page of its own
+    assert await kwargs["capture_url_callback"]("https://bot.example/r/gone") is None
+    db.get_item_by_url.assert_not_called()
     db.save_items.assert_not_called()

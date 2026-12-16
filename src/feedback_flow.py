@@ -134,6 +134,11 @@ def vote_buttons(
         InlineKeyboardButton(SKIP_LABEL, callback_data=f"vote:{item_id}:skip:1"),
     ]]
     if username:
+        # Telegram caps callback data at 64 bytes and ":" separates its parts.
+        # An author that breaks either (long domain, port) is left out; the
+        # handler then takes it from the stored item.
+        if ":" in username or len(f"mute:{username}:{item_id}".encode()) > 64:
+            username = ""
         rows.append([
             InlineKeyboardButton(fav_label, callback_data=f"fav:{username}:{item_id}"),
             InlineKeyboardButton(mute_label, callback_data=f"mute:{username}:{item_id}"),

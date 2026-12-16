@@ -20,6 +20,7 @@ from src.email_ingest import MailboxFetcher
 from src.newsletter import NewsletterProcessor
 from src.error_logger import attach_db_error_handler
 from src.capture import minimal_url_item, text_item
+from src.webhook_server import redirect_item_id
 from src.profile_compiler import render_preferences_md, scoring_profile
 
 # Configure logging with colored console output
@@ -319,6 +320,8 @@ def init_components(settings, num_tweets=None, hours=None):
             tweet = db.get_item(item_id)
             if tweet:
                 return tweet
+            if not item_id.isdigit():
+                return None  # a stored article, not something X can look up
             tweet = twitter.fetch_tweet(item_id)
             if not tweet:
                 return None
@@ -398,6 +401,10 @@ def init_components(settings, num_tweets=None, hours=None):
     # Capture: any URL or text the user sends becomes an item (+ implied like)
     async def on_capture_url(url: str) -> dict | None:
         def _capture():
+            # A tracking link copied from one of our messages names its item
+            own_id = redirect_item_id(redirect_base_url, url)
+            if own_id:
+                return db.get_item(own_id)
             existing = db.get_item_by_url(url)
             if existing:
                 return existing

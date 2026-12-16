@@ -92,6 +92,13 @@ _LINK_ATTEMPTS = 3
 _RETRY_TEXT = "⚠️ Couldn't check that prompt right now. Try again in a moment."
 
 
+def _had_message(item: dict) -> bool:
+    """The item was put in a chat before, by a digest or (with no delivery
+    time) opened by hand. A new card then keeps that delivery time, or lack
+    of one."""
+    return bool(item.get("sent_to_telegram") or item.get("telegram_message_id"))
+
+
 def _row_vote(row: Optional[dict]) -> Optional[tuple[Vote, tuple]]:
     """(vote, (source, message_id)) of a saved vote row, or None."""
     if not row:
@@ -223,7 +230,13 @@ class FeedbackMixin:
         # was already sent, else post it with its own vote keyboard
         elif data.startswith("qt:"):
             _, _, quoted_id = data.partition(":")
-            await self._send_quoted_tweet(quoted_id, query.message.message_id)
+            await self._bring_up_item(quoted_id, query.message.message_id)
+
+        # Numbered button of a below-threshold list: "item:{item_id}" → the
+        # same, for a stored item of any type
+        elif data.startswith("item:"):
+            _, _, item_id = data.partition(":")
+            await self._bring_up_item(item_id, query.message.message_id, manual=True)
 
         # Handle undo: "undo:{item_id}"
         elif data.startswith("undo:"):
@@ -250,26 +263,39 @@ class FeedbackMixin:
                         voted_buttons(item_id, vote, undo=False), query=query,
                     )
                 return
+            generation = self._vote_generation.get(item_id)
             await self._cancel_vote(item_id, restore_keyboard=False)
+            if self._vote_generation.get(item_id) != generation:
+                return  # voted again meanwhile: that vote's keyboard stays
             self._item_votes.pop(item_id, None)
             self._vote_origins.pop(item_id, None)
-            username = self._tweet_authors.get(item_id)
+            links = await self._links_for(item_id, query)  # also restores the author
+            # Voting on a card again (a pasted link) leaves its earlier vote
+            # saved: undoing goes back to that one. "Rest are meh" never took
+            # the vote buttons away, so its skips don't either.
+            saved = await self._saved_vote(item_id)
+            if self._vote_generation.get(item_id) != generation:
+                return
+            if saved and saved[1][0] != "meh":
+                self._item_votes[item_id], self._vote_origins[item_id] = saved
             await self._set_keyboard(
                 query.message.message_id,
-                self._make_tweet_buttons(
-                    item_id, username, **await self._links_for(item_id, query),
-                ),
-                query=query,
+                self._current_keyboard(item_id, self._tweet_authors.get(item_id), **links),
+                query=query, item_id=item_id, generation=generation,
             )
             logger.info(f"Feedback undone: item={item_id}")
 
-        # Handle favorite author: "fav:{username}:{item_id}"
+        # Handle favorite author: "fav:{username}:{item_id}" (username empty
+        # when it would not fit: the item's stored author)
         elif data.startswith("fav:"):
             parts = data.split(":")
             if len(parts) != 3:
                 return
 
             _, username, item_id = parts
+            username = username or await self._author_of(item_id, query)
+            if not username:
+                return
 
             state = None
             if self.favorite_author_callback:
@@ -294,6 +320,9 @@ class FeedbackMixin:
                 return
 
             _, username, item_id = parts
+            username = username or await self._author_of(item_id, query)
+            if not username:
+                return
 
             state = None
             if self.mute_author_callback:
@@ -311,9 +340,31 @@ class FeedbackMixin:
                 query=query,
             )
 
+    async def _author_of(self, item_id: str, query) -> Optional[str]:
+        """The author of the item on the tapped card, from memory or (after a
+        restart) its stored row. Tells the user when it can't be found."""
+        username = self._tweet_authors.get(item_id)
+        if not username and self.lookup_message_callback:
+            # Not through _links_for: it skips the lookup once links are known
+            card = self._card_of(query.message.message_id)
+            try:
+                item = await self.lookup_message_callback(card)
+            except Exception as e:
+                logger.warning(f"Message lookup failed for {card}: {e}")
+                item = None
+            if item and item.get("item_id") == item_id:
+                self._remember_links(item)
+                username = self._tweet_authors.get(item_id)
+        if not username:
+            await self._notify("Couldn't look up that author. Try again in a moment.")
+        return username
+
     def _remember_links(self, tweet: dict) -> tuple[Optional[str], Optional[str]]:
         """Note (and return) the ids of the tweet ``tweet`` quotes and the
-        one it replies to, so re-rendered keyboards keep their extra rows."""
+        one it replies to, and its author, so re-rendered keyboards keep
+        all their rows."""
+        if tweet.get("author_username") and not self._tweet_authors.get(tweet["item_id"]):
+            self._tweet_authors[tweet["item_id"]] = tweet["author_username"]
         quoted_id = quoted_item_id(tweet)
         if quoted_id:
             self._quoted_items[tweet["item_id"]] = quoted_id
@@ -370,12 +421,15 @@ class FeedbackMixin:
         if labels:
             self._link_labels[message.message_id] = labels
 
-    async def _send_quoted_tweet(
+    async def _bring_up_item(
         self, quoted_id: str, tapped_message_id: Optional[int] = None,
+        manual: bool = False,
     ) -> bool:
-        """Bring up a quoted / parent tweet so it can be voted on in its own
-        right: a reply pointing at its message if it was already sent, else
-        (fetched and stored) the tweet itself with the normal vote keyboard."""
+        """Bring up a quoted / parent tweet (or a listed item) so it can be
+        voted on in its own right: a reply pointing at its message if it was already sent, else
+        (fetched and stored) the tweet itself with the normal vote keyboard.
+        ``manual``: opened from a list, so not a digest delivery; only the
+        message id is recorded, and "rest are meh" never counts it."""
         here = await self._point_to_known(quoted_id, tapped_message_id)
         if here is not None:
             return here
@@ -386,10 +440,13 @@ class FeedbackMixin:
             tweet = await self.like_tweet_callback(quoted_id)
         except Exception as e:
             logger.error(f"Error fetching quoted tweet {quoted_id}: {e}")
-            await self._notify(f"Error fetching tweet {quoted_id}.")
+            await self._notify(f"Error loading item {quoted_id}.")
             return False
         if not tweet:
-            await self._notify(f"Tweet {quoted_id} not found.")
+            await self._notify(
+                f"Tweet {quoted_id} not found." if quoted_id.isdigit()
+                else "That item is no longer stored."
+            )
             return False
         self._tweet_authors[quoted_id] = tweet.get("author_username")
         # Message ids are per chat: one from another chat names a stranger here.
@@ -406,7 +463,11 @@ class FeedbackMixin:
         try:
             sent = await self.application.bot.send_message(
                 chat_id=self.chat_id,
-                text=self._format_like_message(tweet),
+                text=(
+                    self._format_like_message(tweet)
+                    if (tweet.get("content_type") or "tweet") == "tweet"
+                    else self._format_item_message(tweet)
+                ),
                 reply_markup=self._make_tweet_buttons(
                     quoted_id, tweet.get("author_username"),
                     quoted_id=nested_quoted, parent_id=nested_parent,
@@ -420,7 +481,8 @@ class FeedbackMixin:
         # items.telegram_message_id holds ONE message per item. Any earlier
         # one is gone (or in another chat) by now, so this becomes it.
         await self._remember_sent(
-            quoted_id, sent.message_id, replacement=bool(tweet.get("sent_to_telegram")),
+            quoted_id, sent.message_id,
+            replacement=manual or _had_message(tweet),
         )
         return True
 
@@ -442,8 +504,8 @@ class FeedbackMixin:
         if runs:
             own = next((r for r in runs if tapped_message_id in r.messages), None)
             await self._notify(
-                f"That tweet is coming up as #{own.pending[quoted_id]} in this digest."
-                if own else "That tweet is coming up in a digest that is still being sent."
+                f"That item is coming up as #{own.pending[quoted_id]} in this digest."
+                if own else "That item is coming up in a digest that is still being sent."
             )
             return True
         return None
@@ -501,9 +563,26 @@ class FeedbackMixin:
         message: str,
         vote: Optional[Vote] = None,
         reason: Optional[str] = None,
+        stored: Optional[dict] = None,
     ) -> bool:
-        """Send a captured item and record an immediate vote (with undo)."""
+        """Send a captured item and record an immediate vote (with undo).
+
+        ``stored``: the item's row. If it already has a message in this chat,
+        the vote goes on that message (with a reply pointing at it) instead
+        of a copy: an item keeps one message id, so a copy would cut the
+        original off from reactions and notes after a restart."""
         vote = vote or Vote("up", 1)
+        stored = stored or {}
+        card = stored.get("telegram_message_id")
+        if card and str(stored.get("telegram_chat_id")) == str(self.chat_id):
+            pointed = await self._point_to_sent(item_id, [card])
+            if pointed is False:
+                return False
+            if pointed:
+                await self._record_vote(
+                    item_id, vote, card, source="like_cmd", grace=True, reason=reason,
+                )
+                return True
         try:
             sent = await self.application.bot.send_message(
                 chat_id=self.chat_id,
@@ -515,7 +594,9 @@ class FeedbackMixin:
         except Exception as e:
             logger.error(f"Error sending liked item {item_id}: {e}")
             return False
-        await self._remember_sent(item_id, sent.message_id)
+        await self._remember_sent(
+            item_id, sent.message_id, replacement=_had_message(stored),
+        )
         await self._record_vote(
             item_id, vote, sent.message_id, source="like_cmd", grace=True, reason=reason,
         )
@@ -526,7 +607,8 @@ class FeedbackMixin:
     ) -> None:
         """Map a sent message to its item, in memory and (if wired) in the DB
         so reactions and reply-notes still resolve after a restart.
-        ``replacement``: it stands in for an earlier message that is gone."""
+        ``replacement``: record the message only, not a delivery time (it
+        stands in for an earlier message, or the reader opened it by hand)."""
         self._message_items[message_id] = item_id
         if self.mark_sent_callback:
             try:

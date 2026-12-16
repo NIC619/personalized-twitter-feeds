@@ -187,6 +187,8 @@ python main.py --bot-only
 | --- | --- |
 | A message containing a URL, e.g. `great read https://… the preconf section` | Every URL (tweet, article, anything) is fetched, scored, stored and upvoted; the other words are saved as your reason, so no reason prompt follows |
 | `:like URL [why]` / `:dislike URL [why]` (`:down` works too) | Same, with the vote stated explicitly |
+| A link copied from one of the bot's own messages (`…/r/<id>`) | Same; it votes on that item directly |
+| Any URL of an item already sent to the chat | The vote goes on its existing message; the bot replies to that message so you can jump to it |
 | A profile URL | Author starred |
 | `:star @handle …` (or profile URLs; several allowed) | Authors starred (toggle) |
 | `:note your thought` | Stored as a note item, upvoted |
@@ -222,6 +224,9 @@ title-plus-blurb. It is gone. Now:
   failed run retries them. Gmail: enable IMAP, create an app password, and use the label
   name as the folder.
 - **`/newsletter <issue URL>`** does the same for an issue published on the web.
+- **Below threshold**: each issue ends with a numbered list of the links that did not pass
+  (score, link, reason). Tap a number to get that item as its own message with the usual vote
+  buttons; if it was already sent, the bot points at that message instead.
 
 ```bash
 # Feeds table (existing deployments)
