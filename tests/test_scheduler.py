@@ -832,6 +832,23 @@ class TestInbox:
 
         assert stats["inbox"] == {"emails": 0, "entries": 0, "sent": 0}
 
+    def test_score_items_flags_only_passing_items_for_resend(self, components):
+        from src.claude_filter import ClaudeFilter
+        twitter, _, telegram, db = components
+        claude = ClaudeFilter(api_key="x")
+        claude.score_tweets = MagicMock(return_value=[
+            {"item_id": "hi", "score": 55, "reason": ""}, {"item_id": "lo", "score": 54, "reason": ""},
+        ])
+        curator = DailyCurator(
+            twitter=twitter, claude=claude, telegram=telegram, db=db, filter_threshold=55,
+        )
+        items = [
+            {"item_id": i, "author_username": "a", "text": i} for i in ("hi", "lo", "unscored")
+        ]
+        assert curator.score_items(items) is items  # all returned and saved
+        db.save_items.assert_called_once_with(items)
+        assert [i["filtered"] for i in items] == [True, False, False]
+
     def test_score_items_uses_profile_and_saves(self, components, mock_embedding_manager):
         twitter, claude, telegram, db = components
         curator = self._curator(components, None, None)
@@ -839,7 +856,7 @@ class TestInbox:
         items = [{"item_id": "n1", "text": "t"}]
         curator.score_items(items)
         claude.filter_tweets.assert_called_once()
-        assert claude.filter_tweets.call_args[1]["threshold"] == 0
+        assert claude.filter_tweets.call_args[1]["threshold"] == curator.default_threshold
         db.save_items.assert_called_once_with(items)
 
 
