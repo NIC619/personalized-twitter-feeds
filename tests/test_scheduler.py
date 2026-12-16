@@ -774,6 +774,18 @@ class TestInbox:
         telegram.send_below_threshold.assert_awaited_once_with([new], 50, earlier=1)
 
     @pytest.mark.asyncio
+    async def test_item_opened_by_hand_is_not_delivered_again(self, components):
+        twitter, claude, telegram, db = components
+        mailbox = self._mailbox("12")
+        opened = {"item_id": "o", "filter_score": 60, "sent_to_telegram": None, "telegram_message_id": 9}
+        newsletter = MagicMock()
+        newsletter.from_email.return_value = self._result([opened], [])
+        curator = self._curator(components, mailbox, newsletter)
+        await curator.process_inbox()
+        telegram.send_issue_digest.assert_not_awaited()
+        mailbox.acknowledge.assert_called_once_with("12")
+
+    @pytest.mark.asyncio
     async def test_issue_with_no_scored_links_sends_nothing(self, components):
         twitter, claude, telegram, db = components
         mailbox = self._mailbox("2")

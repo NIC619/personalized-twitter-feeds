@@ -478,7 +478,11 @@ class DailyCurator:
                     if i.get("filter_score") is not None
                     and i["filter_score"] < self.default_threshold
                 ]
-                pending = [i for i in good if not i.get("sent_to_telegram")]
+                # An item opened by hand has a message but no delivery time
+                pending = [
+                    i for i in good
+                    if not (i.get("sent_to_telegram") or i.get("telegram_message_id"))
+                ]
                 # Each below-threshold link is listed on the run that first
                 # scores it: retries (re-extraction, failed acknowledgement)
                 # never repeat it, and links scored on an earlier attempt are

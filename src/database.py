@@ -167,7 +167,8 @@ class DatabaseClient:
 
     def get_unsent_filtered(self, hours: int = 48, limit: int = 200) -> list[dict]:
         """Items that passed the filter but were never delivered (e.g. a run
-        that failed mid-send), newest first within the last ``hours``."""
+        that failed mid-send), newest first within the last ``hours``. An item
+        opened by hand has a message but no delivery time: not unsent."""
         since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
         try:
             result = (
@@ -175,6 +176,7 @@ class DatabaseClient:
                 .select("*")
                 .eq("filtered", True)
                 .is_("sent_to_telegram", "null")
+                .is_("telegram_message_id", "null")
                 .gte("fetched_at", since)
                 .order("fetched_at", desc=True)
                 .limit(limit)
@@ -213,9 +215,9 @@ class DatabaseClient:
     ) -> None:
         """Mark an item as sent to Telegram, as this message of this chat.
 
-        ``replacement``: the message stands in for an earlier one, so the
-        original delivery time stays (it places the item in its digest run,
-        which "rest are meh" goes by)."""
+        ``replacement``: the message stands in for an earlier one, or the
+        reader opened the item by hand, so the delivery time stays as it is
+        (it places the item in its digest run, which "rest are meh" goes by)."""
         values = {"telegram_message_id": telegram_message_id, "telegram_chat_id": chat_id}
         if not replacement:
             values["sent_to_telegram"] = _now()

@@ -1592,7 +1592,7 @@ class TestAlreadySent:
         send.side_effect = reply_fails
         await self._tap(vote_bot)
         assert send.call_args[1]["reply_markup"].inline_keyboard[0][0].callback_data == "vote:9:up:2"
-        vote_bot.mark_sent_callback.assert_awaited_once_with("9", 600)
+        vote_bot.mark_sent_callback.assert_awaited_once_with("9", 600, replacement=True)
         await self._tap(vote_bot)
         assert send.call_args[1]["reply_to_message_id"] == 600
 
@@ -1671,7 +1671,7 @@ class TestAlreadySent:
         await self._tap(vote_bot)
         send.assert_awaited_once()
         assert "reply_to_message_id" not in send.call_args[1]
-        vote_bot.mark_sent_callback.assert_awaited_once_with("9", 555)
+        vote_bot.mark_sent_callback.assert_awaited_once_with("9", 555, replacement=True)
 
     @pytest.mark.asyncio
     async def test_sent_by_digest_during_lookup(self, vote_bot, sample_tweet):
@@ -3018,7 +3018,7 @@ class TestBelowThreshold:
             self._item("mid", 42, "Routers <benchmark>", reason="Promotes a product & more"),
         ], 50)
         assert len(msgs) == 1
-        text = msgs[0]
+        text = msgs[0][0]
         assert "Below threshold (50)" in text and "2 not sent" in text
         assert text.index("42") < text.index("20")
         assert '<a href="https://e.com/mid">Routers &lt;benchmark&gt;</a> — Ann' in text
@@ -3026,14 +3026,19 @@ class TestBelowThreshold:
 
     def test_article_title_preferred(self, bot):
         item = self._item("a", 30, "raw", article={"title": "Article title"})
-        assert "Article title" in bot._format_below_threshold([item], 50)[0]
+        assert "Article title" in bot._format_below_threshold([item], 50)[0][0]
 
     def test_long_lists_split_under_telegram_limit(self, bot):
         items = [self._item(f"i{n}", 30, "x" * 120, reason="y" * 200) for n in range(40)]
         msgs = bot._format_below_threshold(items, 50)
         assert len(msgs) > 1
-        assert all(len(m) <= 4096 for m in msgs)
-        assert sum(m.count("<a href=") for m in msgs) == 40
+        assert all(len(m) <= 4096 for m, _ in msgs)
+        assert sum(m.count("<a href=") for m, _ in msgs) == 40
+        # Numbers run on across messages, and each message has its own buttons
+        labels = [[b.text for row in kb.inline_keyboard for b in row] for _, kb in msgs]
+        assert [x for part in labels for x in part] == [str(n) for n in range(1, 41)]
+        for (text, _), part in zip(msgs, labels):
+            assert all(f"{n}. <b>30</b>" in text for n in part)
 
     @pytest.mark.asyncio
     async def test_send_skips_empty_and_survives_errors(self, vote_bot):
@@ -3058,14 +3063,14 @@ class TestBelowThreshold:
         vote_bot.send_below_threshold.assert_awaited_once_with([low], 50)
 
     def test_earlier_count_in_header(self, bot):
-        text = bot._format_below_threshold([self._item("a", 30)], 50, earlier=3)[0]
+        text = bot._format_below_threshold([self._item("a", 30)], 50, earlier=3)[0][0]
         assert "+3 scored earlier, not repeated" in text
 
     def test_oversized_url_shown_unlinked(self, bot):
         item = self._item("big", 30, "Big one", url="https://e.com/?" + "q=1&" * 5000)
         msgs = bot._format_below_threshold([item], 50)
-        assert len(msgs) == 1 and len(msgs[0]) < 1000
-        assert "Big one" in msgs[0] and "<a href" not in msgs[0]
+        assert len(msgs) == 1 and len(msgs[0][0]) < 1000
+        assert "Big one" in msgs[0][0] and "<a href" not in msgs[0][0]
 
     @pytest.mark.asyncio
     async def test_issue_header_counts_passing_not_pending(self, vote_bot):
@@ -3088,7 +3093,7 @@ class TestBelowThreshold:
 
     def test_count_only_when_no_new_rejects(self, bot):
         msgs = bot._format_below_threshold([], 50, earlier=2)
-        assert msgs == ["🔽 <i>2 below threshold (50), scored earlier, not repeated</i>"]
+        assert msgs == [("🔽 <i>2 below threshold (50), scored earlier, not repeated</i>", None)]
 
     @pytest.mark.asyncio
     async def test_send_count_only(self, vote_bot):
@@ -3150,3 +3155,198 @@ class TestStarRejectsNonHandles:
         assert lines[1] == "⭐ @alice starred"
         assert [c.kwargs["username"] for c in cb.await_args_list] == ["alice"]
 
+
+class TestListedItemButton:
+    STORED = {
+        "item_id": "blog_1", "content_type": "blog_post", "title": "Routers & price",
+        "text": "Routers & price\n\nBenchmarks three aggregators.", "url": "https://e.com/p",
+        "author_username": "e.com", "author_name": "Mrrobot", "metrics": {}, "raw_data": {},
+        "sent_to_telegram": None, "telegram_message_id": None, "telegram_chat_id": None,
+    }
+
+    def _tap(self, bot):
+        update, query = _query("item:blog_1")
+        return bot._handle_feedback(update, MagicMock()), query
+
+    def test_callback_data_fits_telegram_limit(self, bot):
+        item = {**self.STORED, "item_id": "blog_" + "f" * 16, "filter_score": 30}
+        _, kb = bot._format_below_threshold([item], 50)[0]
+        assert len(kb.inline_keyboard[0][0].callback_data.encode()) <= 64
+
+    @pytest.mark.asyncio
+    async def test_tap_sends_item_with_vote_keyboard(self, vote_bot):
+        vote_bot.like_tweet_callback = AsyncMock(return_value=dict(self.STORED))
+        vote_bot.mark_sent_callback = AsyncMock()
+        tap, query = self._tap(vote_bot)
+        await tap
+        kwargs = vote_bot.application.bot.send_message.call_args[1]
+        assert "<b>Routers &amp; price</b>\n\nBenchmarks three aggregators." in kwargs["text"]
+        rows = kwargs["reply_markup"].inline_keyboard
+        assert rows[0][1].callback_data == "vote:blog_1:up:1"
+        vote_bot.mark_sent_callback.assert_awaited_once_with("blog_1", 555, replacement=True)
+        vote_bot.feedback_callback.assert_not_awaited()  # opening is not a vote
+        query.edit_message_reply_markup.assert_not_awaited()  # the list keeps its buttons
+
+    @pytest.mark.asyncio
+    async def test_second_tap_points_at_the_message(self, vote_bot):
+        vote_bot.like_tweet_callback = AsyncMock(return_value=dict(self.STORED))
+        tap, _ = self._tap(vote_bot)
+        await tap
+        vote_bot.application.bot.send_message.return_value = SimpleNamespace(message_id=556)
+        tap, _ = self._tap(vote_bot)
+        await tap
+        assert vote_bot.application.bot.send_message.call_args[1]["reply_to_message_id"] == 555
+        vote_bot.like_tweet_callback.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_missing_item_says_so(self, vote_bot):
+        vote_bot.like_tweet_callback = AsyncMock(return_value=None)
+        tap, _ = self._tap(vote_bot)
+        await tap
+        assert "no longer stored" in vote_bot.application.bot.send_message.call_args[1]["text"]
+
+    @pytest.mark.asyncio
+    async def test_undo_after_restart_keeps_author_row(self, vote_bot):
+        vote_bot.lookup_message_callback = AsyncMock(return_value=dict(self.STORED))
+        update, query = _query("vote:blog_1:up:1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        update, query = _query("undo:blog_1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        await _settle(vote_bot)
+        rows = query.edit_message_reply_markup.call_args[1]["reply_markup"].inline_keyboard
+        assert [b.callback_data for b in rows[1]] == ["fav:e.com:blog_1", "mute:e.com:blog_1"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("author", ["a-very-long-subdomain.of-some-blog.example.com", "e.com:8443"])
+    async def test_awkward_author_is_resolved_from_the_row(self, vote_bot, author):
+        item_id = "blog_" + "f" * 16
+        rows = vote_bot._make_tweet_buttons(item_id, author).inline_keyboard
+        data = [b.callback_data for b in rows[1]]
+        assert data == [f"fav::{item_id}", f"mute::{item_id}"]
+        row = {**self.STORED, "item_id": item_id, "author_username": author}
+        vote_bot.lookup_message_callback = AsyncMock(return_value=row)  # as after a restart
+        vote_bot.favorite_author_callback = AsyncMock(return_value="favorited")
+        vote_bot.mute_author_callback = AsyncMock(return_value="muted")
+        for d in data:
+            update, _ = _query(d)
+            await vote_bot._handle_feedback(update, MagicMock())
+        vote_bot.favorite_author_callback.assert_awaited_once_with(username=author)
+        vote_bot.mute_author_callback.assert_awaited_once_with(username=author)
+
+    @pytest.mark.asyncio
+    async def test_unknown_author_is_reported_not_toggled(self, vote_bot):
+        vote_bot.favorite_author_callback = AsyncMock()
+        update, _ = _query("fav::blog_1")
+        await vote_bot._handle_feedback(update, MagicMock())
+        vote_bot.favorite_author_callback.assert_not_awaited()
+        assert "author" in vote_bot.application.bot.send_message.call_args[1]["text"]
+
+    def test_at_most_100_buttons_per_message(self, bot):
+        items = [
+            {"item_id": f"b{n}", "filter_score": 1, "title": "T", "url": "https://e.com/" + "x" * 2000}
+            for n in range(120)
+        ]
+        msgs = bot._format_below_threshold(items, 50)
+        assert [sum(len(r) for r in kb.inline_keyboard) for _, kb in msgs] == [100, 20]
+
+    @pytest.mark.parametrize("change, expected", [
+        ({"author_name": None}, "<b>e.com</b>"),
+        ({"title": "AI", "text": "AIs are coming"}, "AIs are coming"),
+        ({"title": None, "text": "w " * 100 + "the end"}, "the end"),
+    ])
+    def test_stored_row_formatting(self, bot, change, expected):
+        assert expected in bot._format_item_message({**self.STORED, **change})
+
+
+class TestCaptureKnownItem:
+    """A pasted URL (or tracking link) of an item that is already in the chat."""
+
+    ROW = {
+        **TestListedItemButton.STORED, "telegram_message_id": 77, "telegram_chat_id": 12345,
+        "sent_to_telegram": "2026-12-05T01:00:00+00:00",
+    }
+
+    async def _paste(self, bot, row):
+        bot.capture_url_callback = AsyncMock(return_value=dict(row))
+        bot.mark_sent_callback = AsyncMock()
+        update = MagicMock()
+        update.message.reply_text = AsyncMock(return_value=AsyncMock())
+        await bot._capture_url(update, "https://bot.example/r/blog_1", reason="why")
+        return bot.application.bot
+
+    @pytest.mark.asyncio
+    async def test_votes_on_the_existing_card(self, vote_bot):
+        api = await self._paste(vote_bot, self.ROW)
+        api.send_message.assert_awaited_once()
+        assert api.send_message.call_args[1]["reply_to_message_id"] == 77
+        assert vote_bot._pending_feedback["blog_1"]["message_id"] == 77
+        vote_bot.mark_sent_callback.assert_not_awaited()  # mapping and delivery time untouched
+        vote_bot._pending_feedback["blog_1"]["task"].cancel()
+
+    @pytest.mark.asyncio
+    async def test_card_gone_sends_a_replacement(self, vote_bot):
+        import telegram.error
+        vote_bot.application.bot.send_message = AsyncMock(side_effect=[
+            telegram.error.BadRequest("Message to be replied not found"),
+            SimpleNamespace(message_id=555),
+        ])
+        await self._paste(vote_bot, self.ROW)
+        vote_bot.mark_sent_callback.assert_awaited_once_with("blog_1", 555, replacement=True)
+        vote_bot._pending_feedback["blog_1"]["task"].cancel()
+
+    @pytest.mark.asyncio
+    async def test_card_in_another_chat_is_ignored(self, vote_bot):
+        api = await self._paste(vote_bot, {**self.ROW, "telegram_chat_id": 999})
+        assert "reply_to_message_id" not in api.send_message.call_args[1]
+        assert vote_bot._pending_feedback["blog_1"]["message_id"] == 555
+        vote_bot._pending_feedback["blog_1"]["task"].cancel()
+
+    @pytest.mark.asyncio
+    async def test_replacing_a_hand_opened_card_keeps_delivery_time_null(self, vote_bot):
+        import telegram.error
+        vote_bot.application.bot.send_message = AsyncMock(side_effect=[
+            telegram.error.BadRequest("Message to be replied not found"),
+            SimpleNamespace(message_id=555),
+        ])
+        await self._paste(vote_bot, {**self.ROW, "sent_to_telegram": None})
+        vote_bot.mark_sent_callback.assert_awaited_once_with("blog_1", 555, replacement=True)
+        vote_bot._pending_feedback["blog_1"]["task"].cancel()
+
+    async def _paste_then_undo(self, bot, saved_row):
+        bot.latest_vote_callback = AsyncMock(return_value=saved_row)
+        bot.lookup_message_callback = AsyncMock(return_value=dict(self.ROW))
+        await self._paste(bot, self.ROW)
+        update, query = _query("undo:blog_1", message_id=77)
+        await bot._handle_feedback(update, MagicMock())
+        await _settle(bot)
+        bot.feedback_callback.assert_not_awaited()
+        return query.edit_message_reply_markup.call_args[1]["reply_markup"].inline_keyboard
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["button", "reaction"])
+    async def test_undo_goes_back_to_the_saved_vote(self, vote_bot, source):
+        rows = await self._paste_then_undo(vote_bot, {
+            "value": "down", "strength": 1, "source": source, "telegram_message_id": 77,
+        })
+        assert [b.callback_data for row in rows for b in row] == ["voted"]
+        assert vote_bot._item_votes["blog_1"].vote == "down"
+        assert vote_bot._vote_origins["blog_1"] == (source, 77)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("saved", [
+        None, {"value": "skip", "strength": 1, "source": "meh", "telegram_message_id": 77},
+    ])
+    async def test_undo_without_an_explicit_vote_restores_buttons(self, vote_bot, saved):
+        rows = await self._paste_then_undo(vote_bot, saved)
+        assert rows[0][1].callback_data == "vote:blog_1:up:1"
+        assert "blog_1" not in vote_bot._item_votes
+
+    @pytest.mark.asyncio
+    async def test_author_looked_up_even_when_links_are_known(self, vote_bot):
+        vote_bot._remember_links({"item_id": "blog_1", "author_username": None})
+        vote_bot.lookup_message_callback = AsyncMock(
+            return_value={**self.ROW, "author_username": "e.com:8443"})
+        vote_bot.favorite_author_callback = AsyncMock(return_value="favorited")
+        update, _ = _query("fav::blog_1", message_id=77)
+        await vote_bot._handle_feedback(update, MagicMock())
+        vote_bot.favorite_author_callback.assert_awaited_once_with(username="e.com:8443")

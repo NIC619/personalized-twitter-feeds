@@ -7,7 +7,7 @@ import pytest
 from tornado.httpclient import HTTPClientError
 from tornado.testing import AsyncHTTPTestCase
 
-from src.webhook_server import SECRET_HEADER, make_app, redirect_url, webhook_secret
+from src.webhook_server import SECRET_HEADER, make_app, redirect_item_id, redirect_url, webhook_secret
 
 
 class TestRedirectUrl:
@@ -102,3 +102,23 @@ class TestWebhookSecret:
     def test_make_app_rejects_empty_secret(self):
         with pytest.raises(ValueError):
             make_app(MagicMock(), "", AsyncMock())
+
+
+class TestRedirectItemId:
+    BASE = "https://app.up.railway.app/"
+
+    def test_reverses_redirect_url(self):
+        assert redirect_item_id(self.BASE, redirect_url(self.BASE, "blog_1")) == "blog_1"
+        assert redirect_item_id(self.BASE, "http://APP.up.railway.app/r/42?x=1") == "42"
+        assert redirect_item_id(self.BASE, "https://app.up.railway.app:443/r/42/") == "42"
+        assert redirect_item_id("https://e.com:8443/bot/", "https://e.com:8443/bot/r/42") == "42"
+        assert redirect_item_id("https://e.com:8443", "https://e.com/r/42") is None
+        assert redirect_item_id("https://e.com", "https://e.com:80/r/42") is None
+        assert redirect_item_id("https://e.com", "http://e.com:80/r/42") == "42"
+        assert redirect_item_id(self.BASE, "https://app.up.railway.app:bad/r/42") is None
+
+    def test_other_urls(self):
+        for url in ("https://e.com/r/42", "https://app.up.railway.app/health",
+                    "https://app.up.railway.app/r/", "https://app.up.railway.app/r/a/b"):
+            assert redirect_item_id(self.BASE, url) is None
+        assert redirect_item_id(None, "https://app.up.railway.app/r/42") is None

@@ -42,6 +42,8 @@ logger = logging.getLogger(__name__)
 # Longest href the below-threshold list links; longer ones show the title
 # unlinked so one URL cannot push a message past Telegram's size limits.
 MAX_LIST_HREF = 1000
+LIST_BUTTONS_PER_ROW = 5
+MAX_LIST_BUTTONS = 100  # Telegram's limit for one message's keyboard
 
 
 class FeedsMixin:
@@ -176,37 +178,52 @@ class FeedsMixin:
 
     def _format_below_threshold(
         self, items: list[dict], threshold: int, earlier: int = 0,
-    ) -> list[str]:
+    ) -> list[tuple[str, Optional[InlineKeyboardMarkup]]]:
         """The issue's links that did not pass, best first, as one or more
-        messages (each under Telegram's 4096-character limit). ``earlier``
-        counts below-threshold links scored before (not repeated here)."""
+        (text, keyboard) messages, each under Telegram's 4096-character
+        limit. Links are numbered across messages; each message's buttons
+        open its own numbers as votable items. ``earlier`` counts
+        below-threshold links scored before (not repeated here)."""
         ranked = sorted(items, key=lambda i: i.get("filter_score") or 0, reverse=True)
         if ranked:
             head = f"🔽 <b>Below threshold ({threshold})</b> · {len(ranked)} not sent"
             if earlier:
                 head += f"\n<i>+{earlier} scored earlier, not repeated</i>"
+            head += "\n<i>Tap a number to open that item and vote on it.</i>"
         else:
             head = f"🔽 <i>{earlier} below threshold ({threshold}), scored earlier, not repeated</i>"
         messages, current = [], head
-        for item in ranked:
+        buttons: list[InlineKeyboardButton] = []
+
+        def _flush() -> None:
+            rows = [
+                buttons[i : i + LIST_BUTTONS_PER_ROW]
+                for i in range(0, len(buttons), LIST_BUTTONS_PER_ROW)
+            ]
+            messages.append((current, InlineKeyboardMarkup(rows) if rows else None))
+
+        for number, item in enumerate(ranked, 1):
             title = self._escape_html(self._clip(
                 (item.get("article") or {}).get("title") or item.get("title") or item["url"], 120,
             ))
             href = self._escape_url(self._link(item))
             # A huge URL would blow the message budget: show the title unlinked
             linked = f'<a href="{href}">{title}</a>' if len(href) <= MAX_LIST_HREF else title
-            line = f"\n\n<b>{item.get('filter_score')}</b> · {linked}"
+            line = f"\n\n{number}. <b>{item.get('filter_score')}</b> · {linked}"
             source = item.get("author_name") or item.get("author_username")
             if source:
                 line += f" — {self._escape_html(self._clip(source, 40))}"
             if item.get("filter_reason"):
                 line += f"\n<i>{self._escape_html(self._clip(item['filter_reason'], 200))}</i>"
-            if len(current) + len(line) > 3800:
-                messages.append(current)
-                current = line.lstrip("\n")
+            if len(current) + len(line) > 3800 or len(buttons) >= MAX_LIST_BUTTONS:
+                _flush()
+                current, buttons = line.lstrip("\n"), []
             else:
                 current += line
-        messages.append(current)
+            buttons.append(InlineKeyboardButton(
+                str(number), callback_data=f"item:{item['item_id']}",
+            ))
+        _flush()
         return messages
 
     async def send_below_threshold(
@@ -217,11 +234,11 @@ class FeedsMixin:
         is logged, not retried."""
         if not self.application or not (items or earlier):
             return
-        for text in self._format_below_threshold(items, threshold, earlier):
+        for text, keyboard in self._format_below_threshold(items, threshold, earlier):
             try:
                 await self.application.bot.send_message(
                     chat_id=self.chat_id, text=text, parse_mode="HTML",
-                    disable_web_page_preview=True,
+                    disable_web_page_preview=True, reply_markup=keyboard,
                 )
             except Exception as e:
                 logger.error(f"Error sending below-threshold list: {e}")
