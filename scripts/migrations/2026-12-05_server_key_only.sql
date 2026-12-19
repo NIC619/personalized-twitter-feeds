@@ -120,7 +120,8 @@ DECLARE
     -- Every table/view the app has created (the sequences they own count too).
     app_relations text[] := ARRAY['items', 'signals', 'item_embeddings', 'preference_profiles',
                                   'feeds', 'x_users', 'blocked_keywords', 'error_log',
-                                  'favorite_authors', 'muted_authors', 'item_votes'];
+                                  'favorite_authors', 'muted_authors', 'item_votes',
+                                  'newsletter_issues'];
     app_routines text[] := ARRAY['match_voted_items', 'set_vote_reason_if_latest'];
 BEGIN
     IF current_setting('server_version_num')::int >= 170000 THEN

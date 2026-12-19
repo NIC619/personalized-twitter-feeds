@@ -71,6 +71,7 @@ class TelegramCurator(
         thread_callback: Optional[Callable] = None,
         like_blog_callback: Optional[Callable] = None,
         newsletter_callback: Optional[Callable] = None,
+        essay_links_callback: Optional[Callable] = None,
         feed_add_callback: Optional[Callable] = None,
         feed_list_callback: Optional[Callable] = None,
         feed_remove_callback: Optional[Callable] = None,
@@ -110,7 +111,10 @@ class TelegramCurator(
             like_tweet_callback: Async callback function(item_id) → tweet dict or None
             thread_callback: Async callback function(item_id) → list of tweet dicts or None
             like_blog_callback: Async callback function(url) → blog post dict or None
-            newsletter_callback: Async function(url) → {"entries": n, "items": [scored item dicts]}
+            newsletter_callback: Async function(url) → {"entries": n, "items": [passing items],
+                "below": [...], "threshold": n, "unscored": n, "essay_id": id if read as an essay}
+            essay_links_callback: Async function(essay item_id) → same shape (no essay_id), for
+                the links of an issue that was read as an essay; None if the item is gone
             feed_add_callback: Async function(url) → feed dict (discovered + saved) or None
             feed_list_callback: Async function() → list of feed dicts
             feed_remove_callback: Async function(url) → None
@@ -167,6 +171,7 @@ class TelegramCurator(
         self.thread_callback = thread_callback
         self.like_blog_callback = like_blog_callback
         self.newsletter_callback = newsletter_callback
+        self.essay_links_callback = essay_links_callback
         self.feed_add_callback = feed_add_callback
         self.feed_list_callback = feed_list_callback
         self.feed_remove_callback = feed_remove_callback
@@ -203,6 +208,7 @@ class TelegramCurator(
         self._linked_prompts: set[int] = set()  # prompt msg ids already linked to their vote row
         self._closed_prompts: dict[int, None] = {}  # recently closed prompt msg ids (insertion-ordered)
         self._feed_list: dict[str, list[dict]] = {}  # chat_id → feeds shown by /feed list
+        self._essay_links_running: set[str] = set()  # essays whose links are being scored
         self._blockword_list: dict[str, list[str]] = {}  # chat_id → keyword list shown
         self._keyboard_locks: dict[int, list] = {}  # message_id → [Lock, users]: ordered keyboard edits
         self._tasks: set[asyncio.Task] = set()  # background tasks (reason proposals)

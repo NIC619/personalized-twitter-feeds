@@ -3,6 +3,8 @@
 from email.message import EmailMessage
 from unittest.mock import MagicMock
 
+import pytest
+
 from src.email_ingest import MailboxFetcher, parse_email
 
 
@@ -90,6 +92,9 @@ class _FakeImap:
     def unselect(self):
         self.unselected = True
 
+    def response(self, code):
+        return code, [b"4242"] if code == "UIDVALIDITY" else [None]
+
     def logout(self):
         pass
 
@@ -145,6 +150,27 @@ class TestAcknowledge:
         f = MailboxFetcher("imap.x", "u", "p", imap_factory=lambda: imap)
         f.fetch_unseen(); f.mark_seen("1")
         assert not imap.closed
+
+    def test_unseen_mail_carries_folder_and_uidvalidity(self):
+        imap = _FakeImap({b"1": _multipart("a")})
+        f = MailboxFetcher("imap.x", "u", "p", folder="Newsletters", imap_factory=lambda: imap)
+        [mail] = f.fetch_unseen()
+        assert mail["mailbox"] == "imap.x/Newsletters" and mail["uidvalidity"] == "4242"
+
+    def test_uidvalidity_unknown_without_response(self):
+        imap = _FakeImap({b"1": _multipart("a")})
+        imap.response = lambda code: (_ for _ in ()).throw(AttributeError())
+        f = MailboxFetcher("imap.x", "u", "p", imap_factory=lambda: imap)
+        assert f.fetch_unseen()[0]["uidvalidity"] is None
+
+    @pytest.mark.parametrize("delete", [False, True])
+    def test_refused_store_raises(self, delete):
+        imap = _FakeImap({b"1": _multipart("a")})
+        imap.uid = lambda cmd, *args: ("NO", [b"read-only"])
+        f = MailboxFetcher("imap.x", "u", "p", delete_processed=delete, imap_factory=lambda: imap)
+        with pytest.raises(RuntimeError, match="failed: NO"):
+            f.acknowledge("1")
+        assert imap.unselected  # still disconnected cleanly
 
 
 class TestTlsVerification:

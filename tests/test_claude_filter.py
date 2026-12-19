@@ -256,6 +256,29 @@ class TestExtractNewsletterEntries:
         assert kwargs["tools"] == [EXTRACT_TOOL]
         assert "Issue 1" in kwargs["messages"][0]["content"]
 
+    def test_kind_and_web_url(self, claude_filter):
+        block = SimpleNamespace(type="tool_use", name="extract_entries", input={
+            "issue_kind": "essay", "web_url": "https://www.a16z.news/p/charts",
+            "entries": [{"title": "A", "url": "https://a.example"}],
+        })
+        claude_filter.client.messages.create.return_value = SimpleNamespace(content=[block])
+
+        result = claude_filter.extract_newsletter("Charts", "text")
+
+        assert result["kind"] == "essay"
+        assert result["web_url"] == "https://www.a16z.news/p/charts"
+        assert [e["url"] for e in result["entries"]] == ["https://a.example"]
+
+    def test_unknown_kind_is_digest_and_bad_web_url_dropped(self, claude_filter):
+        block = SimpleNamespace(type="tool_use", name="extract_entries", input={
+            "issue_kind": "other", "web_url": "mailto:x@y", "entries": [],
+        })
+        claude_filter.client.messages.create.return_value = SimpleNamespace(content=[block])
+
+        result = claude_filter.extract_newsletter("t", "x")
+
+        assert result == {"kind": "digest", "web_url": None, "entries": []}
+
     def test_no_tool_block_raises_after_retry(self, claude_filter):
         from src.claude_filter import NoToolCallError
         claude_filter.client.messages.create.return_value = SimpleNamespace(content=[])

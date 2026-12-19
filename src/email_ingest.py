@@ -105,6 +105,10 @@ class MailboxFetcher:
             if status != "OK":
                 raise RuntimeError("IMAP search failed")
             uids = (data[0] or b"").split()
+            # UIDs are only unique within one folder and UIDVALIDITY: kept so
+            # an email without a Message-ID still has a stable identity
+            mailbox = f"{self.host}/{self.folder}"
+            uidvalidity = self._uidvalidity(conn)
             out = []
             for uid in uids[:limit]:
                 status, parts = conn.uid("fetch", uid, "(BODY.PEEK[])")
@@ -116,12 +120,26 @@ class MailboxFetcher:
                     continue
                 parsed = parse_email(raw)
                 parsed["uid"] = uid.decode() if isinstance(uid, bytes) else str(uid)
+                parsed["mailbox"] = mailbox
+                parsed["uidvalidity"] = uidvalidity
                 out.append(parsed)
             if uids:
                 logger.info(f"Mailbox {self.folder}: {len(uids)} unseen, processing {len(out)}")
             return out
         finally:
             self._close(conn)
+
+    @staticmethod
+    def _uidvalidity(conn) -> Optional[str]:
+        """The selected folder's UIDVALIDITY (from SELECT's untagged response)."""
+        try:
+            _, data = conn.response("UIDVALIDITY")
+        except Exception:
+            return None
+        value = (data or [None])[0]
+        if isinstance(value, bytes):
+            value = value.decode(errors="replace")
+        return str(value) if value else None
 
     def acknowledge(self, uid: str) -> None:
         """Mark a processed message seen, or delete it when configured."""
@@ -133,7 +151,9 @@ class MailboxFetcher:
     def mark_seen(self, uid: str) -> None:
         conn = self._connect()
         try:
-            conn.uid("store", uid, "+FLAGS", "(\\Seen)")
+            status, data = conn.uid("store", uid, "+FLAGS", "(\\Seen)")
+            if status != "OK":
+                raise RuntimeError(f"STORE \\Seen on {uid} failed: {status} {data}")
         finally:
             self._close(conn)
 
@@ -145,7 +165,9 @@ class MailboxFetcher:
         client's next expunge."""
         conn = self._connect()
         try:
-            conn.uid("store", uid, "+FLAGS", "(\\Seen \\Deleted)")
+            status, data = conn.uid("store", uid, "+FLAGS", "(\\Seen \\Deleted)")
+            if status != "OK":
+                raise RuntimeError(f"STORE \\Deleted on {uid} failed: {status} {data}")
             try:
                 status, _ = conn.uid("expunge", uid)
             except Exception as e:  # imaplib raises on BAD/NO for unknown commands

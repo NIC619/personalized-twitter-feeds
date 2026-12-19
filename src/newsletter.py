@@ -3,9 +3,15 @@
 One place for the pipeline shared by ``/newsletter <url>`` and the mailbox
 step of the daily run: issue text → LLM extraction of the linked items →
 items (deduplicated against the store) → scoring.
+
+The same extraction call labels the issue a digest (a list of links: each
+link is scored) or an essay (one piece of writing whose links are
+references: the issue itself is scored as one article, and its links are
+kept on that item for ``essay_links``, the "score its links instead" button).
 """
 
 import logging
+import re
 from collections import OrderedDict
 from typing import Callable, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -16,6 +22,13 @@ logger = logging.getLogger(__name__)
 
 # Emails whose extracted links are remembered until acknowledged
 MAX_REMEMBERED_ISSUES = 50
+
+# Inline links of the page text (``anchor <url>``): dropped from an essay's body
+INLINE_LINK = re.compile(r"[ \t]*<https?://[^>\s]*>")
+
+# Delivery state of a stored row, carried onto a rebuilt item so the caller
+# can tell it was already sent
+DELIVERY_FIELDS = ("sent_to_telegram", "telegram_message_id", "telegram_chat_id")
 
 TRACKING_PARAMS = ("utm_", "ref", "ref_src", "mc_cid", "mc_eid", "fbclid", "gclid", "_hsenc", "_hsmi")
 
@@ -32,8 +45,12 @@ def clean_url(url: str) -> str:
 
 
 def email_key(mail: dict) -> str:
-    """Stable identity of an email across runs: its Message-ID, else its UID."""
-    return mail.get("message_id") or f"uid:{mail.get('uid')}"
+    """Stable identity of an email across runs: its Message-ID, else its UID
+    scoped to the folder and its UIDVALIDITY (a UID alone is reused when the
+    folder is recreated, or names another email in another folder)."""
+    if mail.get("message_id"):
+        return mail["message_id"]
+    return f"uid:{mail.get('mailbox') or '?'}:{mail.get('uidvalidity') or '?'}:{mail.get('uid')}"
 
 
 class NewsletterProcessor:
@@ -48,7 +65,7 @@ class NewsletterProcessor:
     ):
         """
         Args:
-            claude: ClaudeFilter (for ``extract_newsletter_entries``)
+            claude: ClaudeFilter (for ``extract_newsletter``)
             blog_fetcher: BlogFetcher (page fetch, item building, link resolution)
             db: DatabaseClient
             score: function(items) → items, scoring and persisting new items
@@ -57,11 +74,11 @@ class NewsletterProcessor:
         self.blog_fetcher = blog_fetcher
         self.db = db
         self.score = score
-        # issue key → extracted (and resolved) entries. A retried email reuses
+        # issue key → extraction (kind, entries, essay URL; links resolved). A retried email reuses
         # them, so every attempt covers the same links with the same ids
         # however the LLM or a redirect behaves the second time. In memory:
         # a restart re-extracts.
-        self._issue_entries: OrderedDict[str, list[dict]] = OrderedDict()
+        self._issue_entries: OrderedDict[str, dict] = OrderedDict()
 
     # ------------------------------------------------------------ entry points
 
@@ -87,7 +104,28 @@ class NewsletterProcessor:
         )
 
     def forget_email(self, mail: dict) -> None:
-        self._issue_entries.pop(email_key(mail), None)
+        """Drop what was kept for an acknowledged email (memory and store)."""
+        key = email_key(mail)
+        self._issue_entries.pop(key, None)
+        try:
+            self.db.delete_newsletter_issue(key)
+        except Exception as e:
+            logger.warning(f"Could not delete the saved extraction of {key}: {e}")
+
+    def mark_issue(self, mail: dict, **fields) -> None:
+        """Record delivery progress of an email's issue (``header_sent``,
+        ``essay_listed``), so a retry, even after a restart, skips what went
+        out. A failed write is logged: the retry then repeats that message."""
+        key = email_key(mail)
+        issue = self._issue_entries.get(key)
+        if issue is not None:
+            issue.update(fields)
+            # Write all progress known so far: a later write repairs a failed one
+            fields = {k: issue[k] for k in ("header_sent", "essay_listed") if k in issue}
+        try:
+            self.db.update_newsletter_issue(key, fields)
+        except Exception as e:
+            logger.warning(f"Could not record {fields} for {key}: {e}")
 
     # ----------------------------------------------------------------- pipeline
 
@@ -100,25 +138,149 @@ class NewsletterProcessor:
         resolve_links: bool = False,
         issue_key: Optional[str] = None,
     ) -> dict:
-        """Returns {title, entries, items, fresh_ids} where ``items`` are all
-        linked items in issue order, each scored (fresh ones now, known ones
-        from the store), and ``fresh_ids`` the ids this call sent to scoring."""
-        empty = {"title": title, "entries": 0, "items": [], "fresh_ids": set()}
+        """Returns {title, kind, entries, items, fresh_ids, header_sent,
+        essay_listed} where ``items`` are the issue's items in order, each
+        scored (fresh ones now, known ones from the store), and ``fresh_ids``
+        the ids this call sent to scoring. A digest's items are its links; an
+        essay's single item is the issue itself. ``entries`` is how many
+        links the issue has either way.
+
+        With ``issue_key`` (an email) the extraction is saved per email
+        before anything is scored, and every later attempt, after a restart
+        too, reuses it: same kind, same links, same ids."""
+        empty = {"title": title, "kind": "digest", "entries": 0, "items": [], "fresh_ids": set()}
         if not text.strip():
             return empty
-        entries = self._issue_entries.get(issue_key) if issue_key else None
-        if entries is None:
-            entries = self.claude.extract_newsletter_entries(title, text)
-            if not entries:
+        extraction = self._load_issue(issue_key) if issue_key else None
+        if extraction is None:
+            extraction = self._extract(title, text, issue_url, resolve_links)
+            if extraction is None:
                 return empty
+            if issue_key:
+                extraction = {**extraction, "header_sent": False, "essay_listed": False}
+                self.db.save_newsletter_issue({
+                    "email_key": issue_key, "title": title, "kind": extraction["kind"],
+                    "essay_url": extraction["essay_url"], "entries": extraction["entries"],
+                })
+                self._remember(issue_key, extraction)
+        progress = {
+            "header_sent": bool(extraction.get("header_sent")),
+            "essay_listed": bool(extraction.get("essay_listed")),
+        }
+
+        entries = extraction["entries"]
+        if extraction["essay_url"]:
+            sender = (extra_raw or {}).get("newsletter_sender_name")
+            post = self.blog_fetcher.build_post(
+                url=extraction["essay_url"], title=title,
+                body=INLINE_LINK.sub("", text), author=sender, source="newsletter",
+                original_url=issue_url,
+                extra_raw={
+                    "newsletter_url": issue_url, "newsletter_title": title,
+                    "newsletter_kind": "essay",
+                    # Kept for "score its links instead"; resolved only then
+                    "newsletter_links": entries, "newsletter_resolve": resolve_links,
+                    **(extra_raw or {}),
+                },
+            )
+            # A stored row that is not this essay's (a newsletter stub, a
+            # feed entry) is scored again with the essay's text and links
+            result = self._score_posts(title, [post], rescore_unless_essay=True)
+            links = len(entries)
+            if result["items"] and post["item_id"] not in result["fresh_ids"]:
+                # Stored as an essay before (another email of the same post):
+                # the button offers that row's links
+                links = len(((result["items"][0].get("raw_data") or {}).get("newsletter_links")) or [])
+            logger.info(f"Newsletter '{title}': essay with {links} links")
+            return {**result, "kind": "essay", "entries": links, **progress}
+
+        posts = self._entry_posts(title, entries, issue_url, extra_raw)
+        result = self._score_posts(title, posts)
+        logger.info(f"Newsletter '{title}': {len(entries)} links, {len(result['fresh_ids'])} new")
+        return {**result, "kind": "digest", "entries": len(entries), **progress}
+
+    def essay_links(self, essay: dict) -> dict:
+        """Score the links of an issue that was scored as an essay (the
+        stored essay item), as if it had been a digest. Same shape as
+        ``process``."""
+        raw = essay.get("raw_data") or {}
+        title = raw.get("newsletter_title") or essay.get("title") or ""
+        entries = list(raw.get("newsletter_links") or [])
+        if raw.get("newsletter_resolve"):
+            entries = self._resolve(entries)
+        issue_url = raw.get("newsletter_url")
+        extra_raw = {
+            k: raw[k] for k in ("newsletter_from", "newsletter_sender_name") if k in raw
+        }
+        posts = [
+            p for p in self._entry_posts(title, entries, issue_url, extra_raw)
+            if p["item_id"] != essay.get("item_id")
+        ]
+        result = self._score_posts(title, posts)
+        logger.info(f"Essay '{title}': {len(posts)} links, {len(result['fresh_ids'])} new")
+        return {**result, "kind": "digest", "entries": len(posts)}
+
+    def _load_issue(self, key: str) -> Optional[dict]:
+        """An email's saved extraction: memory first, then the store."""
+        issue = self._issue_entries.get(key)
+        if issue is not None:
+            self._issue_entries.move_to_end(key)  # least recently used goes first
+            return issue
+        row = self.db.get_newsletter_issue(key)
+        if not row:
+            return None
+        issue = {
+            "kind": row.get("kind") or "digest", "essay_url": row.get("essay_url"),
+            "entries": list(row.get("entries") or []),
+            "header_sent": bool(row.get("header_sent")),
+            "essay_listed": bool(row.get("essay_listed")),
+        }
+        logger.info(f"Reusing the saved extraction of {key} ({issue['kind']})")
+        self._remember(key, issue)
+        return issue
+
+    def _remember(self, key: str, issue: dict) -> None:
+        self._issue_entries[key] = issue
+        while len(self._issue_entries) > MAX_REMEMBERED_ISSUES:
+            self._issue_entries.popitem(last=False)
+
+    def _extract(
+        self, title: str, text: str, issue_url: Optional[str], resolve_links: bool,
+    ) -> Optional[dict]:
+        """Extraction with links resolved: {kind, entries, essay_url}, where
+        ``essay_url`` is set when the issue is scored as an essay (its links
+        are kept unresolved). None when there is nothing to score."""
+        extraction = self.claude.extract_newsletter(title, text)
+        entries = extraction.get("entries") or []
+        essay_url = None
+        if extraction.get("kind") == "essay":
+            web_url = extraction.get("web_url")
+            if web_url and resolve_links:
+                final = self.blog_fetcher.resolve_url(web_url)
+                if final and final.startswith(("http://", "https://")):
+                    web_url = final
+            if not web_url and issue_url and issue_url.startswith(("http://", "https://")):
+                web_url = issue_url
+            if web_url:
+                essay_url = clean_url(web_url)
+            else:
+                logger.info(f"Essay '{title}' has no web address; scoring its links instead")
+        if essay_url is None:
+            if not entries:
+                return None
             if resolve_links:
                 entries = self._resolve(entries)
-            if issue_key:
-                self._issue_entries[issue_key] = entries
-                while len(self._issue_entries) > MAX_REMEMBERED_ISSUES:
-                    self._issue_entries.popitem(last=False)
+        return {
+            "kind": "essay" if essay_url else "digest", "entries": entries,
+            "essay_url": essay_url,
+        }
 
-        items = []
+    def _entry_posts(
+        self, title: str, entries: list[dict], issue_url: Optional[str],
+        extra_raw: Optional[dict],
+    ) -> list[dict]:
+        """One item per distinct link."""
+        posts = []
         seen: set[str] = set()
         for e in entries:
             post = self.blog_fetcher.build_post(
@@ -133,21 +295,39 @@ class NewsletterProcessor:
             if post["item_id"] in seen:
                 continue
             seen.add(post["item_id"])
-            items.append(post)
+            posts.append(post)
+        return posts
 
-        # Skip ones already scored (same link in several issues / feeds)
-        already = self.db.get_scored_ids([i["item_id"] for i in items])
-        fresh = [i for i in items if i["item_id"] not in already]
-        # Read the known rows before scoring: once fresh scores are saved, a
+    def _score_posts(
+        self, title: str, items: list[dict], rescore_unless_essay: bool = False,
+    ) -> dict:
+        """Score the items not scored before; known ones come from the store.
+        A fresh item takes the delivery state of its stored row, if any (an
+        unscored item can still have been sent by hand).
+        ``rescore_unless_essay``: also score known rows not saved as an essay.
+        Returns {title, items (in order), fresh_ids}."""
+        ids = [i["item_id"] for i in items]
+        already = self.db.get_scored_ids(ids) if items else set()
+        # Read the stored rows before scoring: once fresh scores are saved, a
         # failure here would make the retry treat them as known (never listed)
-        known = self.db.get_items([i["item_id"] for i in items if i["item_id"] in already]) if already else {}
+        stored = self.db.get_items(ids) if items else {}
+
+        def _is_fresh(item: dict) -> bool:
+            if item["item_id"] not in already:
+                return True
+            row = stored.get(item["item_id"]) or {}
+            return rescore_unless_essay and (row.get("raw_data") or {}).get("newsletter_kind") != "essay"
+
+        fresh = [i for i in items if _is_fresh(i)]
+        for item in fresh:
+            row = stored.get(item["item_id"]) or {}
+            item.update({k: row[k] for k in DELIVERY_FIELDS if row.get(k)})
         if fresh:
             self.score(fresh)
         scored = {i["item_id"]: i for i in fresh}
-        ordered = [scored.get(i["item_id"]) or known.get(i["item_id"]) for i in items]
-        logger.info(f"Newsletter '{title}': {len(entries)} links, {len(fresh)} new")
+        ordered = [scored.get(i["item_id"]) or stored.get(i["item_id"]) for i in items]
         return {
-            "title": title, "entries": len(entries), "items": [i for i in ordered if i],
+            "title": title, "items": [i for i in ordered if i],
             "fresh_ids": {i["item_id"] for i in fresh},
         }
 

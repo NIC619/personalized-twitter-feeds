@@ -117,3 +117,59 @@ async def test_captured_items_are_scored_against_the_real_threshold():
         score = main.NewsletterProcessor.call_args[1]["score"]
         score([{"item_id": "a"}])
     assert claude_filter.filter_tweets.call_args[1]["threshold"] == 55
+
+
+def _newsletter_callbacks():
+    """init_components with a threshold of 55; returns (db, processor, bot kwargs)."""
+    names = [
+        "TwitterClient", "ClaudeFilter", "DatabaseClient", "EmbeddingManager",
+        "attach_db_error_handler", "BlogFetcher", "FeedFetcher", "MailboxFetcher",
+        "NewsletterProcessor", "TelegramCurator", "DailyCurator",
+    ]
+    with patch.multiple(main, **{n: MagicMock() for n in names}):
+        settings = MagicMock(redirect_base_url=None, development_mode=True, filter_threshold=55)
+        main.init_components(settings)
+        return (
+            main.DatabaseClient.return_value, main.NewsletterProcessor.return_value,
+            main.TelegramCurator.call_args[1],
+        )
+
+
+@pytest.mark.asyncio
+async def test_newsletter_essay_reply_carries_its_id():
+    db, newsletter, kwargs = _newsletter_callbacks()
+    essay = {"item_id": "blog_e", "filter_score": 70}
+    newsletter.from_page.return_value = {
+        "title": "Charts", "kind": "essay", "entries": 8, "items": [essay], "fresh_ids": {"blog_e"},
+    }
+    reply = await kwargs["newsletter_callback"]("https://www.a16z.news/p/charts")
+    assert reply["essay_id"] == "blog_e" and reply["items"] == [essay] and reply["entries"] == 8
+
+
+@pytest.mark.asyncio
+async def test_essay_links_skips_delivered_but_lists_every_rejected_link():
+    db, newsletter, kwargs = _newsletter_callbacks()
+    essay = {"item_id": "blog_e", "raw_data": {"newsletter_links": []}}
+    db.get_item.return_value = essay
+    new_good = {"item_id": "g1", "filter_score": 80}
+    old_good = {"item_id": "g2", "filter_score": 80, "telegram_message_id": 9}
+    new_low = {"item_id": "l1", "filter_score": 20}
+    old_low = {"item_id": "l2", "filter_score": 20}
+    newsletter.essay_links.return_value = {
+        "title": "Charts", "kind": "digest", "entries": 4,
+        "items": [new_good, old_good, new_low, old_low], "fresh_ids": {"g1", "l1"},
+    }
+
+    reply = await kwargs["essay_links_callback"]("blog_e")
+
+    newsletter.essay_links.assert_called_once_with(essay)
+    assert reply["items"] == [new_good] and reply["below"] == [new_low, old_low]
+    assert reply["threshold"] == 55 and "essay_id" not in reply
+
+
+@pytest.mark.asyncio
+async def test_essay_links_of_a_missing_item():
+    db, newsletter, kwargs = _newsletter_callbacks()
+    db.get_item.return_value = None
+    assert await kwargs["essay_links_callback"]("blog_e") is None
+    newsletter.essay_links.assert_not_called()

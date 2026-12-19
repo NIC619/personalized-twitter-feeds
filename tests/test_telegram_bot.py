@@ -3350,3 +3350,153 @@ class TestCaptureKnownItem:
         update, _ = _query("fav::blog_1", message_id=77)
         await vote_bot._handle_feedback(update, MagicMock())
         vote_bot.favorite_author_callback.assert_awaited_once_with(username="e.com:8443")
+
+
+class TestEssayIssues:
+    ESSAY = {"item_id": "blog_" + "e" * 16, "filter_score": 30}
+
+    @pytest.mark.asyncio
+    async def test_essay_header_offers_its_links(self, vote_bot):
+        vote_bot._send_scored_items = AsyncMock(return_value=[])
+        await vote_bot.send_issue_digest("Charts", [], total=8, passing=0, essay=self.ESSAY)
+        kwargs = vote_bot.application.bot.send_message.await_args.kwargs
+        assert "Read as an essay" in kwargs["text"] and "below the threshold" in kwargs["text"]
+        [[button]] = kwargs["reply_markup"].inline_keyboard
+        assert "Score its 8 links" in button.text
+        assert button.callback_data == f"nl_links:{self.ESSAY['item_id']}"
+        assert len(button.callback_data.encode()) <= 64
+
+    @pytest.mark.asyncio
+    async def test_essay_without_links_has_no_button(self, vote_bot):
+        vote_bot._send_scored_items = AsyncMock(return_value=[])
+        await vote_bot.send_issue_digest("Charts", [self.ESSAY], total=0, passing=1, essay=self.ESSAY)
+        kwargs = vote_bot.application.bot.send_message.await_args.kwargs
+        assert "it passed" in kwargs["text"] and kwargs["reply_markup"] is None
+
+    @pytest.mark.asyncio
+    async def test_digest_header_has_no_button(self, vote_bot):
+        vote_bot._send_scored_items = AsyncMock(return_value=[])
+        await vote_bot.send_issue_digest("Issue", [], total=2, passing=1)
+        assert vote_bot.application.bot.send_message.await_args.kwargs["reply_markup"] is None
+
+    @pytest.mark.asyncio
+    async def test_newsletter_command_essay_reply(self, vote_bot):
+        vote_bot.newsletter_callback = AsyncMock(return_value={
+            "entries": 3, "items": [], "below": [self.ESSAY], "threshold": 50,
+            "essay_id": self.ESSAY["item_id"],
+        })
+        vote_bot._send_scored_items = AsyncMock(return_value=[])
+        vote_bot.send_below_threshold = AsyncMock()
+        update = MagicMock(); update.message.reply_text = AsyncMock()
+        await vote_bot._process_newsletter(update, "https://www.a16z.news/p/charts")
+        call = update.message.reply_text.await_args_list[-1]
+        assert "Read as an essay" in call.args[0]
+        assert call.kwargs["reply_markup"].inline_keyboard[0][0].callback_data.startswith("nl_links:")
+        vote_bot.send_below_threshold.assert_awaited_once_with([self.ESSAY], 50)
+
+    @pytest.mark.asyncio
+    async def test_button_scores_links_and_removes_itself(self, vote_bot):
+        good = {"item_id": "blog_g", "filter_score": 80}
+        low = {"item_id": "blog_l", "filter_score": 20}
+        vote_bot.essay_links_callback = AsyncMock(return_value={
+            "entries": 2, "items": [good], "below": [low], "threshold": 50, "unscored": 0,
+        })
+        vote_bot._send_scored_items = AsyncMock(return_value=[(good, 900)])
+        vote_bot.send_below_threshold = AsyncMock()
+        update, query = _query(f"nl_links:{self.ESSAY['item_id']}")
+
+        await vote_bot._handle_feedback(update, MagicMock())
+
+        vote_bot.essay_links_callback.assert_awaited_once_with(self.ESSAY["item_id"])
+        query.edit_message_reply_markup.assert_awaited_once_with(reply_markup=None)
+        assert "Found 2 links; 1 worth your time." in query.message.reply_text.await_args.args[0]
+        vote_bot._send_scored_items.assert_awaited_once_with([good])
+        vote_bot.send_below_threshold.assert_awaited_once_with([low], 50)
+        assert not vote_bot._essay_links_running
+
+    @pytest.mark.asyncio
+    async def test_button_failure_restores_it(self, vote_bot):
+        vote_bot.essay_links_callback = AsyncMock(side_effect=RuntimeError("db down"))
+        update, query = _query(f"nl_links:{self.ESSAY['item_id']}")
+        keyboard = object()
+        query.message.reply_markup = keyboard
+
+        await vote_bot._handle_feedback(update, MagicMock())
+
+        assert [c.kwargs["reply_markup"] for c in query.edit_message_reply_markup.await_args_list] == [None, keyboard]
+        assert "Couldn't score its links" in query.message.reply_text.await_args.args[0]
+        assert not vote_bot._essay_links_running
+
+    @pytest.mark.asyncio
+    async def test_second_tap_while_running_is_ignored(self, vote_bot):
+        release = asyncio.Event()
+
+        async def slow(_):
+            await release.wait()
+            return None
+        vote_bot.essay_links_callback = AsyncMock(side_effect=slow)
+        first = asyncio.create_task(vote_bot._handle_feedback(_query(f"nl_links:{self.ESSAY['item_id']}")[0], MagicMock()))
+        await asyncio.sleep(0)
+        await vote_bot._handle_feedback(_query(f"nl_links:{self.ESSAY['item_id']}")[0], MagicMock())
+        release.set()
+        await first
+        vote_bot.essay_links_callback.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_nothing_left(self, vote_bot):
+        vote_bot.essay_links_callback = AsyncMock(return_value={"entries": 0, "items": [], "below": []})
+        update, query = _query(f"nl_links:{self.ESSAY['item_id']}")
+        await vote_bot._handle_feedback(update, MagicMock())
+        assert "No links left" in query.message.reply_text.await_args.args[0]
+        query.edit_message_reply_markup.assert_awaited_once_with(reply_markup=None)
+
+    @pytest.mark.asyncio
+    async def test_missing_essay(self, vote_bot):
+        vote_bot.essay_links_callback = AsyncMock(return_value=None)
+        update, query = _query(f"nl_links:{self.ESSAY['item_id']}")
+        await vote_bot._handle_feedback(update, MagicMock())
+        assert "no longer stored" in query.message.reply_text.await_args.args[0]
+
+    async def _incomplete(self, vote_bot, result, sent):
+        vote_bot.essay_links_callback = AsyncMock(return_value=result)
+        vote_bot._send_scored_items = AsyncMock(return_value=sent)
+        vote_bot.send_below_threshold = AsyncMock(return_value=True)
+        update, query = _query(f"nl_links:{self.ESSAY['item_id']}")
+        keyboard = object()
+        query.message.reply_markup = keyboard
+        await vote_bot._handle_feedback(update, MagicMock())
+        return query, keyboard
+
+    @pytest.mark.asyncio
+    async def test_unscored_links_bring_the_button_back(self, vote_bot):
+        query, keyboard = await self._incomplete(vote_bot, {
+            "entries": 3, "items": [], "below": [], "threshold": 50, "unscored": 3,
+        }, [])
+        assert query.edit_message_reply_markup.await_args.kwargs["reply_markup"] is keyboard
+        assert "tap the button again" in query.message.reply_text.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_undelivered_item_brings_the_button_back(self, vote_bot):
+        good = {"item_id": "blog_g", "filter_score": 80}
+        query, keyboard = await self._incomplete(vote_bot, {
+            "entries": 1, "items": [good], "below": [], "threshold": 50, "unscored": 0,
+        }, [])
+        assert query.edit_message_reply_markup.await_args.kwargs["reply_markup"] is keyboard
+
+    @pytest.mark.asyncio
+    async def test_failed_list_brings_the_button_back(self, vote_bot):
+        low = {"item_id": "blog_l", "filter_score": 20, "title": "Low", "url": "https://e.com/l"}
+        vote_bot.essay_links_callback = AsyncMock(return_value={
+            "entries": 1, "items": [], "below": [low], "threshold": 50, "unscored": 0,
+        })
+        vote_bot.application.bot.send_message = AsyncMock(side_effect=RuntimeError("flood"))
+        update, query = _query(f"nl_links:{self.ESSAY['item_id']}")
+        keyboard = object()
+        query.message.reply_markup = keyboard
+        await vote_bot._handle_feedback(update, MagicMock())
+        assert query.edit_message_reply_markup.await_args.kwargs["reply_markup"] is keyboard
+
+    @pytest.mark.asyncio
+    async def test_header_reports_failure(self, vote_bot):
+        vote_bot.application.bot.send_message = AsyncMock(side_effect=RuntimeError("flood"))
+        assert await vote_bot.send_issue_header("Charts", 8, passing=0, essay=self.ESSAY) is False

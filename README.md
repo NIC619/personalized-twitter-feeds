@@ -227,6 +227,14 @@ title-plus-blurb. It is gone. Now:
 - **Below threshold**: each issue ends with a numbered list of the links that did not pass
   (score, link, reason). Tap a number to get that item as its own message with the usual vote
   buttons; if it was already sent, the bot points at that message instead.
+- **Essays**: the same model call also labels each issue a *digest* (a list of links) or an
+  *essay* (one piece of writing whose links are references, e.g. a16z's "Charts of the …").
+  An essay is scored as one article (its text, linked to its web version) and its header
+  says "Read as an essay". If the label is wrong, its **Score its N links** button scores the
+  links it kept and sends them like a digest; it comes back if any link could not be scored
+  or sent, so tapping again retries. An essay email with no web address falls back to its
+  links. An email is acknowledged only once its essay header arrived, and a retry after a
+  restart keeps the kind the first attempt saved.
 
 ```bash
 # Feeds table (existing deployments)
@@ -401,8 +409,9 @@ proposes one.
 Subscribed feeds are polled at the start of the daily run, before dedup and the keyword
 blocklist, so their entries are treated exactly like tweets. Newsletter emails are processed
 after the digest (step 5) and on `/inbox`: email HTML → text with inline links → LLM
-extraction → tracking links resolved → dedup against the store → scoring → one digest per
-issue. `/newsletter <url>` runs the same pipeline on a web page.
+extraction (and digest/essay label) → tracking links resolved → dedup against the store →
+scoring → one digest per issue (an essay: the issue itself as one item, its links kept on it
+for the "score its links" button). `/newsletter <url>` runs the same pipeline on a web page.
 
 ## Filtering Criteria
 

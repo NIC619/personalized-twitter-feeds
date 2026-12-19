@@ -187,6 +187,47 @@ class DatabaseClient:
             raise
         return result.data or []
 
+    # ------------------------------------------------ newsletter_issues
+
+    def get_newsletter_issue(self, email_key: str) -> Optional[dict]:
+        """The saved extraction of one newsletter email, or None."""
+        try:
+            result = (
+                self.client.table("newsletter_issues").select("*")
+                .eq("email_key", email_key).limit(1).execute()
+            )
+            return result.data[0] if result.data else None
+        except Exception as e:
+            logger.error(f"Error getting newsletter issue: {e}")
+            raise
+
+    def save_newsletter_issue(self, record: dict) -> None:
+        """Save an email's extraction (``email_key``, ``title``, ``kind``,
+        ``essay_url``, ``entries``) before its items are scored."""
+        try:
+            self.client.table("newsletter_issues").upsert(record, on_conflict="email_key").execute()
+        except Exception as e:
+            logger.error(f"Error saving newsletter issue: {e}")
+            raise
+
+    def update_newsletter_issue(self, email_key: str, fields: dict) -> None:
+        try:
+            (
+                self.client.table("newsletter_issues")
+                .update({**fields, "updated_at": datetime.now(timezone.utc).isoformat()})
+                .eq("email_key", email_key).execute()
+            )
+        except Exception as e:
+            logger.error(f"Error updating newsletter issue: {e}")
+            raise
+
+    def delete_newsletter_issue(self, email_key: str) -> None:
+        try:
+            self.client.table("newsletter_issues").delete().eq("email_key", email_key).execute()
+        except Exception as e:
+            logger.error(f"Error deleting newsletter issue: {e}")
+            raise
+
     def get_scored_ids(self, item_ids: list[str], chunk_size: int = 200) -> set[str]:
         """Return the subset of ``item_ids`` that already have a filter score.
 
