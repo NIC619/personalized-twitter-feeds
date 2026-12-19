@@ -1260,3 +1260,63 @@ class TestInboxEssays:
         await curator.process_inbox()
 
         assert telegram.send_issue_digest.await_args.kwargs["total"] == 7
+
+
+class TestDigestListingDurable:
+    _curator = TestInbox._curator
+    _mailbox = staticmethod(TestInbox._mailbox)
+
+    def _run(self, components, low, own, listed=()):
+        twitter, claude, telegram, db = components
+        newsletter = MagicMock()
+        newsletter.from_email.return_value = {
+            "title": "Issue", "kind": "digest", "entries": 1, "items": [low],
+            "fresh_ids": set(), "own_ids": set(own), "listed_ids": set(listed),
+        }
+        telegram.send_issue_digest = AsyncMock(return_value=[])
+        return self._curator(components, self._mailbox("9"), newsletter), telegram
+
+    @pytest.mark.asyncio
+    async def test_scored_before_a_crash_is_still_listed(self, components):
+        low = {"item_id": "low", "filter_score": 20}
+        curator, telegram = self._run(components, low, own={"low"})
+
+        await curator.process_inbox()
+
+        telegram.send_below_threshold.assert_awaited_once_with([low], 50, earlier=0)
+        mail = curator.newsletter.from_email.call_args.args[0]
+        curator.newsletter.mark_issue.assert_called_once_with(mail, listed_ids=["low"])
+        curator.mailbox.acknowledge.assert_called_once_with("9")
+
+    @pytest.mark.asyncio
+    async def test_already_listed_is_only_counted(self, components):
+        low = {"item_id": "low", "filter_score": 20}
+        curator, telegram = self._run(components, low, own={"low"}, listed={"low"})
+
+        await curator.process_inbox()
+
+        telegram.send_issue_digest.assert_not_awaited()
+        telegram.send_below_threshold.assert_not_awaited()
+        curator.newsletter.mark_issue.assert_not_called()
+        curator.mailbox.acknowledge.assert_called_once_with("9")
+
+    @pytest.mark.asyncio
+    async def test_failed_list_keeps_the_email(self, components):
+        low = {"item_id": "low", "filter_score": 20}
+        curator, telegram = self._run(components, low, own={"low"})
+        telegram.send_below_threshold.return_value = False
+
+        await curator.process_inbox()
+
+        curator.newsletter.mark_issue.assert_not_called()
+        curator.mailbox.acknowledge.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_scored_elsewhere_is_not_listed(self, components):
+        low = {"item_id": "low", "filter_score": 20}
+        curator, telegram = self._run(components, low, own=set())
+
+        await curator.process_inbox()
+
+        telegram.send_below_threshold.assert_not_awaited()
+        curator.mailbox.acknowledge.assert_called_once_with("9")

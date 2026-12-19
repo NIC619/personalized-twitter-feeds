@@ -3500,3 +3500,12 @@ class TestEssayIssues:
     async def test_header_reports_failure(self, vote_bot):
         vote_bot.application.bot.send_message = AsyncMock(side_effect=RuntimeError("flood"))
         assert await vote_bot.send_issue_header("Charts", 8, passing=0, essay=self.ESSAY) is False
+
+
+class TestBelowThresholdWithoutTelegram:
+    @pytest.mark.asyncio
+    async def test_reports_failure_when_links_cannot_be_sent(self, bot):
+        bot.application = None
+        assert await bot.send_below_threshold([{"item_id": "a", "filter_score": 10}], 50) is False
+        assert await bot.send_below_threshold([], 50, earlier=2) is True  # count only
+        assert await bot.send_below_threshold([], 50) is True

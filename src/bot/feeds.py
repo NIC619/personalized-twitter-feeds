@@ -328,8 +328,10 @@ class FeedsMixin:
         """List a newsletter issue's links that scored below the threshold, so
         nothing it linked disappears silently. A failed send is logged;
         returns whether every part was sent."""
-        if not self.application or not (items or earlier):
+        if not (items or earlier):
             return True
+        if not self.application:
+            return not items  # links to list but no way to send them
         ok = True
         for text, keyboard in self._format_below_threshold(items, threshold, earlier):
             try:

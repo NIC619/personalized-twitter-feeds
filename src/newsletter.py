@@ -30,6 +30,9 @@ INLINE_LINK = re.compile(r"[ \t]*<https?://[^>\s]*>")
 # can tell it was already sent
 DELIVERY_FIELDS = ("sent_to_telegram", "telegram_message_id", "telegram_chat_id")
 
+# Delivery progress kept per email (newsletter_issues columns)
+PROGRESS_FIELDS = ("header_sent", "essay_listed", "listed_ids")
+
 TRACKING_PARAMS = ("utm_", "ref", "ref_src", "mc_cid", "mc_eid", "fbclid", "gclid", "_hsenc", "_hsmi")
 
 
@@ -114,14 +117,15 @@ class NewsletterProcessor:
 
     def mark_issue(self, mail: dict, **fields) -> None:
         """Record delivery progress of an email's issue (``header_sent``,
-        ``essay_listed``), so a retry, even after a restart, skips what went
-        out. A failed write is logged: the retry then repeats that message."""
+        ``essay_listed``, ``listed_ids``), so a retry, even after a restart,
+        skips what went out. A failed write is logged: the retry then repeats
+        that message."""
         key = email_key(mail)
         issue = self._issue_entries.get(key)
         if issue is not None:
             issue.update(fields)
             # Write all progress known so far: a later write repairs a failed one
-            fields = {k: issue[k] for k in ("header_sent", "essay_listed") if k in issue}
+            fields = {k: issue[k] for k in PROGRESS_FIELDS if k in issue}
         try:
             self.db.update_newsletter_issue(key, fields)
         except Exception as e:
@@ -157,7 +161,10 @@ class NewsletterProcessor:
             if extraction is None:
                 return empty
             if issue_key:
-                extraction = {**extraction, "header_sent": False, "essay_listed": False}
+                extraction = {
+                    **extraction, "header_sent": False, "essay_listed": False,
+                    "scored_ids": [], "listed_ids": [],
+                }
                 self.db.save_newsletter_issue({
                     "email_key": issue_key, "title": title, "kind": extraction["kind"],
                     "essay_url": extraction["essay_url"], "entries": extraction["entries"],
@@ -194,10 +201,23 @@ class NewsletterProcessor:
             logger.info(f"Newsletter '{title}': essay with {links} links")
             return {**result, "kind": "essay", "entries": links, **progress}
 
+        def _claim(fresh_ids: set[str]) -> None:
+            # Saved before the scores: once they are, a retry sees these links
+            # as known and would otherwise not know this email scored them
+            owned = sorted(set(extraction.get("scored_ids") or []) | fresh_ids)
+            self.db.update_newsletter_issue(issue_key, {"scored_ids": owned})
+            extraction["scored_ids"] = owned
+
         posts = self._entry_posts(title, entries, issue_url, extra_raw)
-        result = self._score_posts(title, posts)
+        result = self._score_posts(title, posts, before_scoring=_claim if issue_key else None)
         logger.info(f"Newsletter '{title}': {len(entries)} links, {len(result['fresh_ids'])} new")
-        return {**result, "kind": "digest", "entries": len(entries), **progress}
+        return {
+            **result, "kind": "digest", "entries": len(entries), **progress,
+            # Links this email scored, on this attempt or an earlier one, and
+            # those its below-threshold list already showed
+            "own_ids": set(extraction.get("scored_ids") or []) | result["fresh_ids"],
+            "listed_ids": set(extraction.get("listed_ids") or []),
+        }
 
     def essay_links(self, essay: dict) -> dict:
         """Score the links of an issue that was scored as an essay (the
@@ -234,6 +254,8 @@ class NewsletterProcessor:
             "entries": list(row.get("entries") or []),
             "header_sent": bool(row.get("header_sent")),
             "essay_listed": bool(row.get("essay_listed")),
+            "scored_ids": list(row.get("scored_ids") or []),
+            "listed_ids": list(row.get("listed_ids") or []),
         }
         logger.info(f"Reusing the saved extraction of {key} ({issue['kind']})")
         self._remember(key, issue)
@@ -300,11 +322,13 @@ class NewsletterProcessor:
 
     def _score_posts(
         self, title: str, items: list[dict], rescore_unless_essay: bool = False,
+        before_scoring: Optional[Callable[[set[str]], None]] = None,
     ) -> dict:
         """Score the items not scored before; known ones come from the store.
         A fresh item takes the delivery state of its stored row, if any (an
         unscored item can still have been sent by hand).
         ``rescore_unless_essay``: also score known rows not saved as an essay.
+        ``before_scoring(fresh ids)`` runs first; if it raises, nothing is scored.
         Returns {title, items (in order), fresh_ids}."""
         ids = [i["item_id"] for i in items]
         already = self.db.get_scored_ids(ids) if items else set()
@@ -323,6 +347,8 @@ class NewsletterProcessor:
             row = stored.get(item["item_id"]) or {}
             item.update({k: row[k] for k in DELIVERY_FIELDS if row.get(k)})
         if fresh:
+            if before_scoring:
+                before_scoring({i["item_id"] for i in fresh})
             self.score(fresh)
         scored = {i["item_id"]: i for i in fresh}
         ordered = [scored.get(i["item_id"]) or stored.get(i["item_id"]) for i in items]

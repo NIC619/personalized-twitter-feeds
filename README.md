@@ -226,7 +226,8 @@ title-plus-blurb. It is gone. Now:
 - **`/newsletter <issue URL>`** does the same for an issue published on the web.
 - **Below threshold**: each issue ends with a numbered list of the links that did not pass
   (score, link, reason). Tap a number to get that item as its own message with the usual vote
-  buttons; if it was already sent, the bot points at that message instead.
+  buttons; if it was already sent, the bot points at that message instead. Each link is listed
+  once per email, and an email stays unread until its list arrived, even across a restart.
 - **Essays**: the same model call also labels each issue a *digest* (a list of links) or an
   *essay* (one piece of writing whose links are references, e.g. a16z's "Charts of the …").
   An essay is scored as one article (its text, linked to its web version) and its header

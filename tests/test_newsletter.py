@@ -295,7 +295,7 @@ class TestEssayMemoryAndKnownRows:
         p.from_email(ESSAY_MAIL)
         p.mark_issue(ESSAY_MAIL, header_sent=True)
         db.update_newsletter_issue.assert_called_once_with(
-            "<e@x>", {"header_sent": True, "essay_listed": False},
+            "<e@x>", {"header_sent": True, "essay_listed": False, "listed_ids": []},
         )
         assert p.from_email(ESSAY_MAIL)["header_sent"] is True  # memory updated too
         db.update_newsletter_issue.side_effect = RuntimeError("down")
@@ -303,7 +303,9 @@ class TestEssayMemoryAndKnownRows:
         # The write after a failed one carries every flag, repairing it
         db.update_newsletter_issue.side_effect = None
         p.mark_issue(ESSAY_MAIL, essay_listed=True)
-        assert db.update_newsletter_issue.call_args.args[1] == {"header_sent": True, "essay_listed": True}
+        assert db.update_newsletter_issue.call_args.args[1] == {
+            "header_sent": True, "essay_listed": True, "listed_ids": [],
+        }
         p.forget_email(ESSAY_MAIL)
         db.delete_newsletter_issue.assert_called_once_with("<e@x>")
         db.delete_newsletter_issue.side_effect = RuntimeError("down")
@@ -379,3 +381,55 @@ class TestEmailKey:
         p.from_email({**first, "uid": "new"})
         assert email_key(first) in p._issue_entries
         assert email_key({**first, "uid": "1"}) not in p._issue_entries
+
+
+DIGEST_MAIL = {"uid": "3", "message_id": "<d@x>", "subject": "Digest", "sender": "a@b", "text": "body"}
+
+
+class TestDigestOwnership:
+    def test_scored_links_are_claimed_before_scoring(self):
+        p, claude, bf, db, score = _processor([ENTRY, {**ENTRY, "url": "https://t.co/r/2"}])
+        order = []
+        db.update_newsletter_issue.side_effect = lambda key, f: order.append(("claim", key, f))
+        score.side_effect = lambda items: order.append(("score",)) or items
+
+        result = p.from_email(DIGEST_MAIL)
+
+        ids = sorted(i["item_id"] for i in result["items"])
+        assert order == [("claim", "<d@x>", {"scored_ids": ids}), ("score",)]
+        assert result["own_ids"] == set(ids) and result["listed_ids"] == set()
+
+    def test_failed_claim_scores_nothing(self):
+        p, claude, bf, db, score = _processor([ENTRY])
+        db.update_newsletter_issue.side_effect = RuntimeError("db down")
+        try:
+            p.from_email(DIGEST_MAIL)
+        except RuntimeError:
+            pass
+        score.assert_not_called()
+
+    def test_restart_remembers_what_this_email_scored_and_listed(self):
+        known = BlogFetcher.build_post(url="https://real.io/a", title="A")["item_id"]
+        p, claude, bf, db, score = _processor([], scored_ids={known})
+        db.get_newsletter_issue.return_value = {
+            "email_key": "<d@x>", "kind": "digest", "essay_url": None,
+            "entries": [{**ENTRY, "url": "https://real.io/a"}],
+            "scored_ids": [known], "listed_ids": ["blog_other"],
+        }
+        result = p.from_email(DIGEST_MAIL)
+        score.assert_not_called()
+        assert result["fresh_ids"] == set()
+        assert result["own_ids"] == {known} and result["listed_ids"] == {"blog_other"}
+
+    def test_web_issues_claim_nothing(self):
+        p, claude, bf, db, score = _processor([ENTRY])
+        result = p.process("t", "text")
+        db.update_newsletter_issue.assert_not_called()
+        assert result["own_ids"] == result["fresh_ids"]
+
+    def test_mark_issue_writes_listed_ids(self):
+        p, claude, bf, db, score = _processor([ENTRY])
+        p.from_email(DIGEST_MAIL)
+        db.update_newsletter_issue.reset_mock()
+        p.mark_issue(DIGEST_MAIL, listed_ids=["blog_a"])
+        assert db.update_newsletter_issue.call_args.args[1]["listed_ids"] == ["blog_a"]
