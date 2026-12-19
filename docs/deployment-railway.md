@@ -87,6 +87,13 @@ marks an item as sent, and an unmarked item is sent again by `--resend-unsent`.
 Run it again after the deploy, to cover items the old version sent in between. It
 stops without changing anything if the chat is ambiguous or message ids collide.
 
+`2026-12-19_newsletter_issues.sql` adds `newsletter_issues`: each newsletter
+email's extraction (digest or essay, its links) and delivery progress, saved before
+anything is scored so a retry after a restart reuses it instead of asking the model
+again. Rows are deleted once the email is acknowledged. Run it **before** deploying
+that version: without the table every newsletter email stays unseen (retried each
+run) until it exists. Server-only (secret key), like the other tables.
+
 `2026-12-05_server_key_only.sql` removes all public (anon) access. Run it
 **after** switching `SUPABASE_KEY` to the secret key everywhere (Railway, every
 local `.env` used by scripts or the MCP server) and redeploying; running it

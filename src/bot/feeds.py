@@ -89,20 +89,94 @@ class FeedsMixin:
             logger.error(f"Error processing newsletter {url}: {e}", exc_info=True)
             await update.message.reply_text(f"Error processing newsletter: {e}")
             return
-        if not result or not result.get("entries"):
+        if not result or not (result.get("entries") or result.get("essay_id")):
             await update.message.reply_text("No linked items found in that page.")
             return
+        await self._send_newsletter_result(update.message.reply_text, result)
+
+    async def _send_newsletter_result(
+        self, reply, result: dict,
+        retry_hint: str = "send /newsletter again to retry them",
+    ) -> bool:
+        """Summary line, then the items that passed and the below-threshold
+        list, for ``/newsletter`` and the "score its links" button. Returns
+        whether everything was scored and sent."""
         items = result.get("items") or []
         below = result.get("below") or []
         unscored = result.get("unscored") or 0
-        reply = f"Found {result['entries']} links; {len(items)} worth your time."
-        if not items and below:
-            reply += " Nothing passed the threshold."
+        markup = None
+        if result.get("essay_id"):
+            reply_text = (
+                "Read as an essay: scored as one article"
+                + (" and it passed." if items else ", below the threshold.")
+            )
+            markup = self._essay_links_keyboard(result["essay_id"], result.get("entries") or 0)
+        else:
+            reply_text = f"Found {result['entries']} links; {len(items)} worth your time."
+            if not items and below:
+                reply_text += " Nothing passed the threshold."
         if unscored:
-            reply += f" {unscored} couldn't be scored; send /newsletter again to retry them."
-        await update.message.reply_text(reply)
-        await self._send_scored_items(items)
-        await self.send_below_threshold(below, result.get("threshold"))
+            reply_text += f" {unscored} couldn't be scored; {retry_hint}."
+        ok = not unscored
+        try:
+            await reply(reply_text, reply_markup=markup)
+        except Exception as e:
+            logger.error(f"Error sending newsletter summary: {e}")
+            ok = False
+        sent = await self._send_scored_items(items)
+        listed = await self.send_below_threshold(below, result.get("threshold"))
+        return ok and len(sent) == len(items) and listed
+
+    @staticmethod
+    def _essay_links_keyboard(essay_id: str, links: int) -> Optional[InlineKeyboardMarkup]:
+        """"Score its links instead" for an issue read as an essay."""
+        if not links:
+            return None
+        label = f"🔗 Not an essay? Score its {links} link{'s' if links != 1 else ''}"
+        return InlineKeyboardMarkup([[
+            InlineKeyboardButton(label, callback_data=f"nl_links:{essay_id}"),
+        ]])
+
+    async def _handle_essay_links(self, query, essay_id: str) -> None:
+        """The "score its links" button of an essay: extract nothing new,
+        score the links kept on the essay item and send them like a digest.
+        The button goes away while it runs, and comes back unless every link
+        was scored and sent, so tapping it again retries."""
+        if not self.essay_links_callback or essay_id in self._essay_links_running:
+            return
+        self._essay_links_running.add(essay_id)
+        keyboard = getattr(query.message, "reply_markup", None)
+        done = False
+        try:
+            await self._set_keyboard(query.message.message_id, None, query=query)
+            try:
+                result = await self.essay_links_callback(essay_id)
+            except Exception as e:
+                logger.error(f"Scoring the links of {essay_id} failed: {e}", exc_info=True)
+                await self._reply_quietly(query, f"Couldn't score its links: {e}")
+                return
+            if result is None:
+                done = True
+                await self._reply_quietly(query, "That essay is no longer stored.")
+                return
+            if not (result.get("items") or result.get("below") or result.get("unscored")):
+                done = True
+                await self._reply_quietly(query, "No links left to send from that issue.")
+                return
+            done = await self._send_newsletter_result(
+                query.message.reply_text, result, retry_hint="tap the button again to retry them",
+            )
+        finally:
+            self._essay_links_running.discard(essay_id)
+            if not done:
+                await self._set_keyboard(query.message.message_id, keyboard, query=query)
+
+    @staticmethod
+    async def _reply_quietly(query, text: str) -> None:
+        try:
+            await query.message.reply_text(text)
+        except Exception as e:
+            logger.error(f"Error replying: {e}")
 
     async def _send_item(
         self, item: dict, position: Optional[tuple[int, int]] = None,
@@ -157,24 +231,46 @@ class FeedsMixin:
 
     async def send_issue_digest(
         self, title: str, items: list[dict], total: int, on_sent=None,
-        passing: Optional[int] = None,
+        passing: Optional[int] = None, essay: Optional[dict] = None,
+        header: bool = True,
     ) -> list[tuple[dict, int]]:
-        """One newsletter issue: a header line, then its items above threshold.
-
-        ``passing`` is how many of the issue's links passed, when that differs
-        from ``items`` (a retry sends only the ones not yet delivered)."""
+        """One newsletter issue: a header line (unless ``header`` is False),
+        then its items above threshold. Arguments as ``send_issue_header``."""
         if not self.application:
             return []
-        passing = len(items) if passing is None else passing
-        header = f"📧 <b>{self._escape_html(title)}</b>\n{passing} of {total} links worth your time."
+        if header:
+            await self.send_issue_header(title, total, passing=len(items) if passing is None else passing, essay=essay)
+        return await self._send_scored_items(items, on_sent=on_sent)
+
+    async def send_issue_header(
+        self, title: str, total: int, passing: int, essay: Optional[dict] = None,
+    ) -> bool:
+        """An issue's header line; returns whether it was sent.
+
+        ``passing`` is how many of the issue's links passed (a retry may send
+        fewer). ``essay`` is the issue's own item when it was read as an
+        essay: the header says so and offers scoring its ``total`` links."""
+        if not self.application:
+            return False
+        markup = None
+        if essay:
+            verdict = "it passed" if passing else "below the threshold"
+            header = (
+                f"📧 <b>{self._escape_html(title)}</b>\n"
+                f"Read as an essay: scored as one article, {verdict}."
+            )
+            markup = self._essay_links_keyboard(essay["item_id"], total)
+        else:
+            header = f"📧 <b>{self._escape_html(title)}</b>\n{passing} of {total} links worth your time."
         try:
             await self.application.bot.send_message(
                 chat_id=self.chat_id, text=header, parse_mode="HTML",
-                disable_web_page_preview=True,
+                disable_web_page_preview=True, reply_markup=markup,
             )
         except Exception as e:
             logger.error(f"Error sending issue header: {e}")
-        return await self._send_scored_items(items, on_sent=on_sent)
+            return False
+        return True
 
     def _format_below_threshold(
         self, items: list[dict], threshold: int, earlier: int = 0,
@@ -228,12 +324,13 @@ class FeedsMixin:
 
     async def send_below_threshold(
         self, items: list[dict], threshold: int, earlier: int = 0,
-    ) -> None:
+    ) -> bool:
         """List a newsletter issue's links that scored below the threshold, so
-        nothing it linked disappears silently. Informational: a failed send
-        is logged, not retried."""
+        nothing it linked disappears silently. A failed send is logged;
+        returns whether every part was sent."""
         if not self.application or not (items or earlier):
-            return
+            return True
+        ok = True
         for text, keyboard in self._format_below_threshold(items, threshold, earlier):
             try:
                 await self.application.bot.send_message(
@@ -242,6 +339,8 @@ class FeedsMixin:
                 )
             except Exception as e:
                 logger.error(f"Error sending below-threshold list: {e}")
+                ok = False
+        return ok
 
     async def _handle_inbox(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE

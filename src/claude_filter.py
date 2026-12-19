@@ -146,20 +146,27 @@ EXTRACT_PROMPT = """Below is the visible text of a newsletter issue or link dige
 
 For each item return: title (as the newsletter names it, cleaned), url (the real destination; prefer non-tracking URLs), summary (the newsletter's one or two sentence description or your own from the surrounding text), author (if named), section (the heading it sits under, if any).
 
+Also classify the issue itself:
+- issue_kind "digest": the issue mainly points the reader to other items (a link roundup, curated list, news digest), even if each link has a paragraph of commentary.
+- issue_kind "essay": the issue is itself one piece of writing (an essay, analysis, column or chart commentary) and its links are references, citations, earlier posts or asides supporting it. Extract those links all the same.
+web_url: the issue's own web address when the text gives it (a "view in browser" / "read online" link, or the post's own URL), else null.
+
 Page title: {page_title}
 
 {page_text}
 
-Call extract_entries with the list, in page order."""
+Call extract_entries with the issue kind, its web URL and the list of items in page order."""
 
 
 EXTRACT_TOOL = {
     "name": "extract_entries",
-    "description": "Return the linked items found in a newsletter page.",
+    "description": "Return the issue's kind, its web URL and the linked items found in it.",
     "strict": True,
     "input_schema": {
         "type": "object",
         "properties": {
+            "issue_kind": {"type": "string", "enum": ["digest", "essay"]},
+            "web_url": {"type": ["string", "null"]},
             "entries": {
                 "type": "array",
                 "items": {
@@ -176,7 +183,7 @@ EXTRACT_TOOL = {
                 },
             }
         },
-        "required": ["entries"],
+        "required": ["issue_kind", "web_url", "entries"],
         "additionalProperties": False,
     },
 }
@@ -370,10 +377,15 @@ class ClaudeFilter:
         return None
 
     def extract_newsletter_entries(self, page_title: str, page_text: str) -> list[dict]:
-        """Extract linked items from a newsletter page via one model call.
+        """The linked items of a newsletter page (see ``extract_newsletter``)."""
+        return self.extract_newsletter(page_title, page_text)["entries"]
+
+    def extract_newsletter(self, page_title: str, page_text: str) -> dict:
+        """Classify a newsletter page and extract its linked items via one model call.
 
         Returns:
-            List of {title, url, summary, author, section} with http(s) URLs.
+            {"kind": "digest" | "essay", "web_url": http(s) URL or None,
+             "entries": [{title, url, summary, author, section}] with http(s) URLs}
         """
         prompt = EXTRACT_PROMPT.format(page_title=page_title, page_text=page_text)
         try:
@@ -397,8 +409,13 @@ class ClaudeFilter:
                         "author": (str(e.get("author")).strip() or None) if e.get("author") else None,
                         "section": (str(e.get("section")).strip() or None) if e.get("section") else None,
                     })
-                return entries
-        return []
+                web_url = str(block.input.get("web_url") or "").strip()
+                return {
+                    "kind": "essay" if block.input.get("issue_kind") == "essay" else "digest",
+                    "web_url": web_url if web_url.startswith(("http://", "https://")) else None,
+                    "entries": entries,
+                }
+        return {"kind": "digest", "web_url": None, "entries": []}
 
     # ----------------------------------------------------------------- helpers
 

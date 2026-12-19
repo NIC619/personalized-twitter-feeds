@@ -426,16 +426,36 @@ def init_components(settings, num_tweets=None, hours=None):
     # Newsletter: LLM extracts the linked items, they are scored like anything else
     newsletter = NewsletterProcessor(claude, blog_fetcher, db, score=_score_and_save)
 
-    async def on_newsletter(url: str) -> dict:
-        result = await asyncio.to_thread(newsletter.from_page, url)
+    def _newsletter_reply(result: dict, undelivered: bool = False) -> dict:
+        """Split a processed issue into what the bot sends. ``undelivered``
+        leaves out passing items already sent (the "score its links" button,
+        which can be tapped again after a partial failure); the
+        below-threshold list is always complete."""
         scored = [i for i in result["items"] if i.get("filter_score") is not None]
         good = [i for i in scored if i["filter_score"] >= settings.filter_threshold]
         below = [i for i in scored if i["filter_score"] < settings.filter_threshold]
-        return {
+        if undelivered:
+            good = [i for i in good if not (i.get("sent_to_telegram") or i.get("telegram_message_id"))]
+        reply = {
             "entries": result["entries"], "items": good,
             "below": below, "threshold": settings.filter_threshold,
             "unscored": len(result["items"]) - len(scored),
         }
+        if result.get("kind") == "essay" and result["items"]:
+            reply["essay_id"] = result["items"][0]["item_id"]
+        return reply
+
+    async def on_newsletter(url: str) -> dict:
+        result = await asyncio.to_thread(newsletter.from_page, url)
+        return _newsletter_reply(result)
+
+    async def on_essay_links(essay_id: str) -> dict | None:
+        def _run():
+            essay = db.get_item(essay_id)
+            if not essay:
+                return None
+            return _newsletter_reply(newsletter.essay_links(essay), undelivered=True)
+        return await asyncio.to_thread(_run)
 
     # Newsletters by email (IMAP), processed after the digest and on /inbox
     mailbox = None
@@ -492,6 +512,7 @@ def init_components(settings, num_tweets=None, hours=None):
         thread_callback=on_fetch_thread,
         like_blog_callback=on_like_blog,
         newsletter_callback=on_newsletter,
+        essay_links_callback=on_essay_links,
         feed_add_callback=on_feed_add,
         feed_list_callback=on_feed_list,
         feed_remove_callback=on_feed_remove,

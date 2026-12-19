@@ -238,6 +238,11 @@ class FeedbackMixin:
             _, _, item_id = data.partition(":")
             await self._bring_up_item(item_id, query.message.message_id, manual=True)
 
+        # Issue read as an essay: "nl_links:{essay item_id}" → score its links
+        elif data.startswith("nl_links:"):
+            _, _, essay_id = data.partition(":")
+            await self._handle_essay_links(query, essay_id)
+
         # Handle undo: "undo:{item_id}"
         elif data.startswith("undo:"):
             _, _, item_id = data.partition(":")

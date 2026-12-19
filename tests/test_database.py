@@ -671,3 +671,35 @@ class TestPublicKeyGuard:
         from src.database import DatabaseClient
         with pytest.raises(ValueError, match="secret key"):
             DatabaseClient(url="https://fake.supabase.co", key=self._jwt("anon"))
+
+
+class TestNewsletterIssues:
+    def test_get(self, db):
+        chain = db.client.table.return_value.select.return_value.eq.return_value.limit.return_value
+        chain.execute.return_value = MagicMock(data=[{"email_key": "<e@x>", "kind": "essay"}])
+        assert db.get_newsletter_issue("<e@x>")["kind"] == "essay"
+        db.client.table.assert_called_with("newsletter_issues")
+        db.client.table.return_value.select.return_value.eq.assert_called_once_with("email_key", "<e@x>")
+
+    def test_get_missing(self, db):
+        chain = db.client.table.return_value.select.return_value.eq.return_value.limit.return_value
+        chain.execute.return_value = MagicMock(data=[])
+        assert db.get_newsletter_issue("<e@x>") is None
+
+    def test_save_upserts_on_the_key(self, db):
+        db.save_newsletter_issue({"email_key": "<e@x>", "kind": "digest"})
+        db.client.table.return_value.upsert.assert_called_once_with(
+            {"email_key": "<e@x>", "kind": "digest"}, on_conflict="email_key",
+        )
+
+    def test_update_and_delete(self, db):
+        db.update_newsletter_issue("<e@x>", {"header_sent": True})
+        fields = db.client.table.return_value.update.call_args.args[0]
+        assert fields["header_sent"] is True and "updated_at" in fields
+        db.delete_newsletter_issue("<e@x>")
+        db.client.table.return_value.delete.return_value.eq.assert_called_once_with("email_key", "<e@x>")
+
+    def test_errors_propagate(self, db):
+        db.client.table.return_value.upsert.return_value.execute.side_effect = RuntimeError("down")
+        with pytest.raises(RuntimeError):
+            db.save_newsletter_issue({"email_key": "k", "kind": "digest"})

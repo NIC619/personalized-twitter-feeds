@@ -490,9 +490,17 @@ class DailyCurator:
                 # another reason are only counted.
                 fresh_ids = result.get("fresh_ids") or set()
                 new_below = [i for i in below if i["item_id"] in fresh_ids]
-                if pending or new_below:
+                essay = result["items"][0] if result.get("kind") == "essay" and result["items"] else None
+                if essay:
+                    sent = await self._send_essay(mail, result, essay, pending, len(good))
+                    if sent is None:
+                        continue
+                    summary["sent"] += sent
+                elif pending or new_below:
                     sent_pairs = await self.telegram.send_issue_digest(
-                        result["title"], pending, total=result["entries"],
+                        result["title"], pending,
+                        # Distinct links: two entries can resolve to one article
+                        total=len(result["items"]),
                         on_sent=self._mark_sent, passing=len(good),
                     )
                     summary["sent"] += len(sent_pairs)
@@ -513,11 +521,52 @@ class DailyCurator:
                         f"'{result['title']}': {len(unscored)} links unscored; email left unseen for retry"
                     )
                     continue
-                await asyncio.to_thread(self.mailbox.acknowledge, mail["uid"])
-                self.newsletter.forget_email(mail)
+                try:
+                    await asyncio.to_thread(self.mailbox.acknowledge, mail["uid"])
+                except Exception as e:
+                    # Still unseen: next run retries it with what was kept
+                    logger.error(f"Acknowledging '{mail.get('subject')}' failed: {e}")
+                    continue
+                await asyncio.to_thread(self.newsletter.forget_email, mail)
         if summary["emails"]:
             logger.info(f"Inbox: {summary}")
         return summary
+
+    async def _send_essay(
+        self, mail: dict, result: dict, essay: dict, pending: list[dict], passing: int,
+    ) -> bool:
+        """An issue read as an essay: its header (the only place offering its
+        links instead), then the essay itself: as a card if it passed, else
+        in the below-threshold list. Each must arrive before the email can
+        be acknowledged; header and listing are recorded per email, so a
+        retry sends only what is missing. Returns how many items were sent,
+        or None when something needed did not go out."""
+        title = result["title"]
+        if essay.get("filter_score") is None:
+            return 0  # unscored: the caller leaves the email for retry
+        if not result.get("header_sent"):
+            if not await self.telegram.send_issue_header(
+                title, total=result["entries"], passing=passing, essay=essay,
+            ):
+                logger.warning(f"'{title}': essay header not delivered; email left unseen for retry")
+                return None
+            await asyncio.to_thread(self.newsletter.mark_issue, mail, header_sent=True)
+        if not passing and not result.get("essay_listed"):
+            # Below the threshold: the list is the only way to open the essay
+            if not await self.telegram.send_below_threshold([essay], self.default_threshold):
+                logger.warning(f"'{title}': essay not listed; email left unseen for retry")
+                return None
+            await asyncio.to_thread(self.newsletter.mark_issue, mail, essay_listed=True)
+        if pending:
+            sent_pairs = await self.telegram.send_issue_digest(
+                title, pending, total=result["entries"], on_sent=self._mark_sent,
+                passing=passing, essay=essay, header=False,
+            )
+            if len(sent_pairs) < len(pending):
+                logger.warning(f"'{title}': essay not delivered; email left unseen for retry")
+                return None
+            return len(sent_pairs)
+        return 0
 
     def score_items(self, items: list[dict]) -> list[dict]:
         """Score and persist items outside the daily batch (newsletters,
