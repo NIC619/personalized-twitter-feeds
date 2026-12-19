@@ -94,6 +94,10 @@ again. Rows are deleted once the email is acknowledged. Run it **before** deploy
 that version: without the table every newsletter email stays unseen (retried each
 run) until it exists. Server-only (secret key), like the other tables.
 
+`2026-12-20_newsletter_issue_listing.sql` adds `newsletter_issues.scored_ids` /
+`listed_ids`, so a digest's below-threshold list is never skipped when the process
+stops between scoring and listing. Run it **before** deploying that version.
+
 `2026-12-05_server_key_only.sql` removes all public (anon) access. Run it
 **after** switching `SUPABASE_KEY` to the secret key everywhere (Railway, every
 local `.env` used by scripts or the MCP server) and redeploying; running it

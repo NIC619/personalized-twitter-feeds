@@ -483,13 +483,17 @@ class DailyCurator:
                     i for i in good
                     if not (i.get("sent_to_telegram") or i.get("telegram_message_id"))
                 ]
-                # Each below-threshold link is listed on the run that first
-                # scores it: retries (re-extraction, failed acknowledgement)
-                # never repeat it, and links scored on an earlier attempt are
-                # not lost if extraction differs. Links scored before for
-                # another reason are only counted.
-                fresh_ids = result.get("fresh_ids") or set()
-                new_below = [i for i in below if i["item_id"] in fresh_ids]
+                # Each below-threshold link this email scored is listed once:
+                # the email's saved record says which it scored (on any
+                # attempt, before a crash too) and which its list already
+                # showed. Links scored before for another reason are only
+                # counted. (Without a record: the ones scored now.)
+                own_ids = result.get("own_ids", result.get("fresh_ids") or set())
+                listed_ids = result.get("listed_ids") or set()
+                new_below = [
+                    i for i in below
+                    if i["item_id"] in own_ids and i["item_id"] not in listed_ids
+                ]
                 essay = result["items"][0] if result.get("kind") == "essay" and result["items"] else None
                 if essay:
                     sent = await self._send_essay(mail, result, essay, pending, len(good))
@@ -504,10 +508,21 @@ class DailyCurator:
                         on_sent=self._mark_sent, passing=len(good),
                     )
                     summary["sent"] += len(sent_pairs)
-                    await self.telegram.send_below_threshold(
+                    listed = await self.telegram.send_below_threshold(
                         new_below, self.default_threshold,
                         earlier=len(below) - len(new_below),
                     )
+                    if new_below and listed:
+                        await asyncio.to_thread(
+                            self.newsletter.mark_issue, mail,
+                            listed_ids=sorted(set(listed_ids) | {i["item_id"] for i in new_below}),
+                        )
+                    elif new_below:
+                        logger.warning(
+                            f"'{result['title']}': below-threshold list not delivered; "
+                            "email left unseen for retry"
+                        )
+                        continue
                     if len(sent_pairs) < len(pending):
                         logger.warning(
                             f"'{result['title']}': {len(pending) - len(sent_pairs)} items not "
