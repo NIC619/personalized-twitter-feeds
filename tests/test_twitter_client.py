@@ -206,6 +206,58 @@ class TestNormalizeTweet:
         assert result["quoted_tweet"]["author_username"] == "carol"
         assert result["raw_data"]["referenced_tweets"] == [{"type": "quoted", "id": "555"}]
 
+    def test_retweet_of_quote_fetches_quote_x_left_out(self, twitter_client):
+        """X expands one level: the original arrives, the tweet it quotes does not."""
+        tweet = _make_tweet(item_id=42, author_id="100",
+                            referenced_tweets=[{"type": "retweeted", "id": "999"}])
+        original = _make_tweet(item_id=999, text="Introducing it", author_id="200",
+                               referenced_tweets=[{"type": "quoted", "id": "555"}])
+        page = _make_page(data=[tweet], includes={
+            "tweets": [original],
+            "users": [_make_user("100", "ercwl"), _make_user("200", "abdel")],
+        })
+        twitter_client._fetch_timeline_with_retry = MagicMock(return_value=iter([page]))
+        quoted = _make_tweet(item_id=555, text="The draft standard", author_id="300")
+        twitter_client.client.posts.get_by_ids = MagicMock(return_value=SimpleNamespace(
+            data=[quoted], includes={"users": [_make_user("300", "gabriel", "Gabriel")]},
+        ))
+
+        [result] = twitter_client.fetch_timeline(max_results=5)
+
+        twitter_client.client.posts.get_by_ids.assert_called_once()
+        assert twitter_client.client.posts.get_by_ids.call_args[1]["ids"] == ["555"]
+        assert result["quoted_tweet"] == {
+            "author_username": "gabriel", "author_name": "Gabriel",
+            "text": "The draft standard", "item_id": "555",
+        }
+
+    def test_quote_lookup_failure_leaves_tweet_as_is(self, twitter_client):
+        tweet = _make_tweet(item_id=42, author_id="100",
+                            referenced_tweets=[{"type": "retweeted", "id": "999"}])
+        original = _make_tweet(item_id=999, author_id="200",
+                               referenced_tweets=[{"type": "quoted", "id": "555"}])
+        page = _make_page(data=[tweet], includes={
+            "tweets": [original], "users": [_make_user("100", "a"), _make_user("200", "b")],
+        })
+        twitter_client._fetch_timeline_with_retry = MagicMock(return_value=iter([page]))
+        twitter_client.client.posts.get_by_ids = MagicMock(side_effect=RuntimeError("X down"))
+
+        [result] = twitter_client.fetch_timeline(max_results=5)
+
+        assert result["item_id"] == "999" and result["quoted_tweet"] is None
+
+    def test_expanded_quote_needs_no_lookup(self, twitter_client):
+        tweet = _make_tweet(item_id=1, author_id="100",
+                            referenced_tweets=[{"type": "quoted", "id": "555"}])
+        page = _make_page(data=[tweet], includes={
+            "tweets": [_make_tweet(item_id=555, author_id="100")],
+            "users": [_make_user("100", "a")],
+        })
+        twitter_client._fetch_timeline_with_retry = MagicMock(return_value=iter([page]))
+        twitter_client.client.posts.get_by_ids = MagicMock()
+        twitter_client.fetch_timeline(max_results=5)
+        twitter_client.client.posts.get_by_ids.assert_not_called()
+
     def test_retweet_without_original_in_includes_falls_back(self, twitter_client):
         tweet = _make_tweet(item_id=42, text="RT @bob: preview", author_id="100",
                             referenced_tweets=[{"type": "retweeted", "id": "999"}])

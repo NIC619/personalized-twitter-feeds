@@ -265,6 +265,7 @@ class TwitterClient:
                 break
 
         logger.info("Fetched %d tweets from timeline", len(tweets))
+        self._fill_missing_quotes(tweets)
         return tweets
 
     def _fetch_timeline_with_retry(
@@ -513,6 +514,7 @@ class TwitterClient:
             "Fetched %d total tweets from %d starred authors",
             len(all_tweets), len(usernames),
         )
+        self._fill_missing_quotes(all_tweets)
         return all_tweets
 
     # ------------------------------------------------------------ authors
@@ -791,9 +793,13 @@ class TwitterClient:
             logger.warning("No author found for tweet %s", item_id)
             return None
 
-        return self._normalize_tweet(tweet, author, ref_tweets_map, users)
+        normalized = self._normalize_tweet(tweet, author, ref_tweets_map, users)
+        self._fill_missing_quotes([normalized])
+        return normalized
 
-    def fetch_tweets(self, item_ids: list[str], chunk_size: int = 100) -> list[dict]:
+    def fetch_tweets(
+        self, item_ids: list[str], chunk_size: int = 100, fill_quotes: bool = True,
+    ) -> list[dict]:
         """Fetch many tweets by id in batches (one API call per 100 ids).
 
         Deleted, protected or otherwise unavailable tweets are silently
@@ -843,7 +849,44 @@ class TwitterClient:
                 out.append(self._normalize_tweet(tweet, author, ref_tweets_map, users))
 
         logger.info("Fetched %d of %d requested tweets", len(out), len(ids))
+        if fill_quotes:
+            self._fill_missing_quotes(out)
         return out
+
+    def _fill_missing_quotes(self, tweets: list[dict]) -> None:
+        """Attach the quoted tweet where X left it out.
+
+        Expansions reach one level only: for a retweet of a quote tweet the
+        response carries the original, but not the tweet the original
+        quotes. Those are fetched here in one batched lookup (billed per
+        tweet, so only for the tweets that need it). Failures are logged and
+        leave the tweets without the quote, as before.
+        """
+        missing: dict[str, list[dict]] = {}
+        for t in tweets:
+            if t.get("quoted_tweet"):
+                continue
+            refs = (t.get("raw_data") or {}).get("referenced_tweets") or []
+            quoted = next((r["id"] for r in refs if r.get("type") == "quoted"), None)
+            if quoted:
+                missing.setdefault(str(quoted), []).append(t)
+        if not missing:
+            return
+        try:
+            found = self.fetch_tweets(list(missing), fill_quotes=False)
+        except Exception as e:
+            logger.warning("Could not fetch %d quoted tweets: %s", len(missing), e)
+            return
+        for q in found:
+            preview = {
+                "author_username": q["author_username"],
+                "author_name": q["author_name"],
+                "text": q["text"],
+                "item_id": q["item_id"],
+            }
+            for t in missing.get(q["item_id"], []):
+                t["quoted_tweet"] = preview
+        logger.info("Filled %d of %d missing quoted tweets", len(found), len(missing))
 
     def fetch_thread(self, item_id: str, max_tweets: int = 50) -> list[dict] | None:
         """Fetch a full thread by walking the reply chain backwards from a tweet.
