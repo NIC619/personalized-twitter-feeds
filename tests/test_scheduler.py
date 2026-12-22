@@ -110,6 +110,24 @@ class TestRunDailyCuration:
         assert stats["fetched"] == 0
 
     @pytest.mark.asyncio
+    async def test_missing_quotes_filled_only_for_what_is_scored(self, curator):
+        tweets = [
+            {"item_id": "1", "author_username": "a", "text": "new", "is_retweet": True},
+            {"item_id": "2", "author_username": "a", "text": "old", "is_retweet": False},
+            {"item_id": "3", "author_username": "a", "text": "spam word", "is_retweet": False},
+        ]
+        curator.twitter.fetch_timeline.return_value = tweets
+        curator.twitter.fetch_user_tweets.return_value = []
+        curator.db.get_favorite_authors.return_value = []
+        curator.db.get_muted_authors.return_value = []
+        curator.db.get_blocked_keywords.return_value = ["spam"]
+        curator._deduplicate_tweets = lambda ts: [t for t in ts if t["item_id"] != "2"]
+        curator.claude.filter_tweets.return_value = []
+        await curator.run_daily_curation()
+        [batch] = curator.twitter.fill_missing_quotes.call_args[0]
+        assert [t["item_id"] for t in batch] == ["1"]
+
+    @pytest.mark.asyncio
     async def test_full_workflow_with_author_tiers(self, curator):
         tweets = [
             {"item_id": "1", "author_username": "fav_author", "text": "a", "is_retweet": False},

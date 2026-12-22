@@ -140,6 +140,16 @@ def _handles_in(posts, max_age_days: int) -> dict[str, str]:
     return out
 
 
+def _quote_preview(tweet: dict) -> dict:
+    """The quote preview of a normalized tweet."""
+    return {
+        "author_username": tweet["author_username"],
+        "author_name": tweet.get("author_name") or tweet["author_username"],
+        "text": tweet.get("text") or "",
+        "item_id": str(tweet["item_id"]),
+    }
+
+
 def _display_name(user: dict) -> str:
     """Display name, or ``@handle`` for a user known only by handle."""
     return user.get("name") or f"@{user['username']}"
@@ -186,6 +196,7 @@ class TwitterClient:
         self.user_store = user_store
         self.user_cache_days = user_cache_days
         self._users: dict[str, tuple[dict, float]] = {}  # id → (user, cached at)
+        self._quote_previews: dict[str, dict] = {}  # tweet id → preview, for quotes X left out
         oauth1 = OAuth1(
             api_key=api_key,
             api_secret=api_secret,
@@ -265,7 +276,6 @@ class TwitterClient:
                 break
 
         logger.info("Fetched %d tweets from timeline", len(tweets))
-        self._fill_missing_quotes(tweets)
         return tweets
 
     def _fetch_timeline_with_retry(
@@ -381,6 +391,7 @@ class TwitterClient:
                     "text": _full_tweet_text(ref_tweet),
                     "item_id": str(ref_tweet["id"]),
                 }
+                self._quote_previews[quoted_tweet["item_id"]] = quoted_tweet
             break
 
         # The tweet this one replies to, when the API included it (it is
@@ -514,7 +525,6 @@ class TwitterClient:
             "Fetched %d total tweets from %d starred authors",
             len(all_tweets), len(usernames),
         )
-        self._fill_missing_quotes(all_tweets)
         return all_tweets
 
     # ------------------------------------------------------------ authors
@@ -749,11 +759,12 @@ class TwitterClient:
                 else:
                     raise
 
-    def fetch_tweet(self, item_id: str) -> dict | None:
+    def fetch_tweet(self, item_id: str, fill_quotes: bool = True) -> dict | None:
         """Fetch a single tweet by ID.
 
         Args:
             item_id: Tweet ID
+            fill_quotes: Also fetch the quoted tweet if X left it out
 
         Returns:
             Normalized tweet dict, or None if not found
@@ -794,12 +805,11 @@ class TwitterClient:
             return None
 
         normalized = self._normalize_tweet(tweet, author, ref_tweets_map, users)
-        self._fill_missing_quotes([normalized])
+        if fill_quotes:
+            self.fill_missing_quotes([normalized])
         return normalized
 
-    def fetch_tweets(
-        self, item_ids: list[str], chunk_size: int = 100, fill_quotes: bool = True,
-    ) -> list[dict]:
+    def fetch_tweets(self, item_ids: list[str], chunk_size: int = 100) -> list[dict]:
         """Fetch many tweets by id in batches (one API call per 100 ids).
 
         Deleted, protected or otherwise unavailable tweets are silently
@@ -849,44 +859,79 @@ class TwitterClient:
                 out.append(self._normalize_tweet(tweet, author, ref_tweets_map, users))
 
         logger.info("Fetched %d of %d requested tweets", len(out), len(ids))
-        if fill_quotes:
-            self._fill_missing_quotes(out)
         return out
 
-    def _fill_missing_quotes(self, tweets: list[dict]) -> None:
+    def fill_missing_quotes(self, tweets: list[dict]) -> None:
         """Attach the quoted tweet where X left it out.
 
         Expansions reach one level only: for a retweet of a quote tweet the
         response carries the original, but not the tweet the original
-        quotes. Those are fetched here in one batched lookup (billed per
-        tweet, so only for the tweets that need it). Failures are logged and
-        leave the tweets without the quote, as before.
+        quotes. Every X read is billed, so callers pass only the tweets they
+        will show (the scheduler: after dedup and the blocklist), and a quote
+        is looked up only if no preview of it is known already: from these
+        tweets themselves, or from any response this client has normalized.
         """
+        for t in tweets:  # a quoted tweet can be in the batch in its own right
+            if t.get("content_type", "tweet") == "tweet" and t.get("item_id") and t.get("author_username"):
+                self._quote_previews.setdefault(str(t["item_id"]), _quote_preview(t))
         missing: dict[str, list[dict]] = {}
         for t in tweets:
             if t.get("quoted_tweet"):
                 continue
             refs = (t.get("raw_data") or {}).get("referenced_tweets") or []
-            quoted = next((r["id"] for r in refs if r.get("type") == "quoted"), None)
-            if quoted:
-                missing.setdefault(str(quoted), []).append(t)
+            quoted = next((str(r["id"]) for r in refs if r.get("type") == "quoted" and r.get("id")), None)
+            if not quoted:
+                continue
+            if quoted in self._quote_previews:
+                t["quoted_tweet"] = dict(self._quote_previews[quoted])
+            else:
+                missing.setdefault(quoted, []).append(t)
         if not missing:
             return
-        try:
-            found = self.fetch_tweets(list(missing), fill_quotes=False)
-        except Exception as e:
-            logger.warning("Could not fetch %d quoted tweets: %s", len(missing), e)
-            return
-        for q in found:
-            preview = {
-                "author_username": q["author_username"],
-                "author_name": q["author_name"],
-                "text": q["text"],
-                "item_id": q["item_id"],
-            }
-            for t in missing.get(q["item_id"], []):
-                t["quoted_tweet"] = preview
+        found = self._lookup_quote_previews(list(missing))
+        for qid, preview in found.items():
+            self._quote_previews[qid] = preview
+            for t in missing.get(qid, []):
+                t["quoted_tweet"] = dict(preview)
         logger.info("Filled %d of %d missing quoted tweets", len(found), len(missing))
+
+    def _lookup_quote_previews(self, ids: list[str], chunk_size: int = 100) -> dict[str, dict]:
+        """{id: quote preview} for ``ids``, one request per 100 and no
+        expansions (only the post itself is billed). Authors go through
+        ``_resolve_users`` (cache first); one that can't be resolved shows as
+        "unknown", like any other preview. A failed chunk is logged and
+        skipped; the other chunks are kept."""
+        posts: list[dict] = []
+        for i in range(0, len(ids), chunk_size):
+            chunk = ids[i : i + chunk_size]
+            try:
+                response = self._with_retry(
+                    lambda: self.client.posts.get_by_ids(ids=chunk, tweet_fields=TWEET_FIELDS),
+                    f"fetching {len(chunk)} quoted tweets",
+                )
+            except Exception as e:
+                logger.warning("Could not fetch %d quoted tweets: %s", len(chunk), e)
+                continue
+            posts += list(getattr(response, "data", None) or [])
+        if not posts:
+            return {}
+        try:
+            users = self._resolve_users(
+                [p.get("author_id") for p in posts], free=_handles_in(posts, self.user_cache_days),
+            )
+        except Exception as e:
+            logger.warning("Could not resolve quoted tweet authors: %s", e)
+            users = {}
+        out = {}
+        for p in posts:
+            author = users.get(str(p.get("author_id")))
+            out[str(p["id"])] = {
+                "author_username": author["username"] if author else "unknown",
+                "author_name": _display_name(author) if author else "Unknown",
+                "text": _full_tweet_text(p),
+                "item_id": str(p["id"]),
+            }
+        return out
 
     def fetch_thread(self, item_id: str, max_tweets: int = 50) -> list[dict] | None:
         """Fetch a full thread by walking the reply chain backwards from a tweet.
@@ -906,7 +951,7 @@ class TwitterClient:
         current_id = item_id
 
         for _ in range(max_tweets):
-            tweet = self.fetch_tweet(current_id)
+            tweet = self.fetch_tweet(current_id, fill_quotes=False)
             if not tweet:
                 if not tweets:
                     return None
@@ -929,6 +974,7 @@ class TwitterClient:
 
         # Return in chronological order (oldest first)
         tweets.reverse()
+        self.fill_missing_quotes(tweets)  # one batch for the whole thread
         return tweets
 
     @staticmethod
