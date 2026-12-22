@@ -613,7 +613,7 @@ class TestFetchThread:
 
     def test_stops_at_max_tweets(self, twitter_client):
         """Should respect the max_tweets safety cap."""
-        def make_tweet_with_parent(item_id_str):
+        def make_tweet_with_parent(item_id_str, fill_quotes=True):
             tid = int(item_id_str)
             if tid > 1:
                 return self._make_normalized_tweet(tid, f"tweet {tid}", replied_to_id=tid - 1)
@@ -1158,3 +1158,105 @@ class TestFreeHandles:
         ]
         self._fetch(twitter_client, posts)
         assert self._looked_up(twitter_client) == ["200"]
+
+
+def _rt_of_quote(rt_id=42, orig_id=999, quoted_id="555"):
+    """A timeline page: a retweet of a quote tweet, without the quoted tweet."""
+    tweet = _make_tweet(item_id=rt_id, author_id="100",
+                        referenced_tweets=[{"type": "retweeted", "id": str(orig_id)}])
+    original = _make_tweet(item_id=orig_id, text="Introducing it", author_id="200",
+                           referenced_tweets=[{"type": "quoted", "id": quoted_id}])
+    return tweet, original
+
+
+class TestMissingQuotes:
+    """X expands one level: a retweet's original arrives, the tweet it quotes does not."""
+
+    def _timeline(self, twitter_client, data, includes_tweets):
+        page = _make_page(data=data, includes={
+            "tweets": includes_tweets,
+            "users": [_make_user("100", "ercwl"), _make_user("200", "abdel")],
+        })
+        twitter_client._fetch_timeline_with_retry = MagicMock(return_value=iter([page]))
+        return twitter_client.fetch_timeline(max_results=10)
+
+    def _x_returns(self, twitter_client, *responses):
+        twitter_client.client.posts.get_by_ids = MagicMock(side_effect=list(responses))
+        return twitter_client.client.posts.get_by_ids
+
+    def test_fetch_itself_looks_nothing_up(self, twitter_client):
+        lookup = self._x_returns(twitter_client)
+        [t] = self._timeline(twitter_client, [_rt_of_quote()[0]], [_rt_of_quote()[1]])
+        assert t["quoted_tweet"] is None
+        lookup.assert_not_called()
+
+    def test_fill_fetches_only_the_post(self, twitter_client):
+        tweet, original = _rt_of_quote()
+        [t] = self._timeline(twitter_client, [tweet], [original])
+        lookup = self._x_returns(twitter_client, SimpleNamespace(
+            data=[_make_tweet(item_id=555, text="The draft standard", author_id="300",
+                              referenced_tweets=[{"type": "replied_to", "id": "1"}])],
+        ))
+        twitter_client.client.users.get_by_ids.return_value = SimpleNamespace(
+            data=[_make_user("300", "gabriel", "Gabriel")])
+
+        twitter_client.fill_missing_quotes([t])
+
+        assert lookup.call_args[1]["ids"] == ["555"]
+        assert "expansions" not in lookup.call_args[1]  # its own parent is not billed
+        assert t["quoted_tweet"] == {
+            "author_username": "gabriel", "author_name": "Gabriel",
+            "text": "The draft standard", "item_id": "555",
+        }
+
+    def test_known_previews_need_no_lookup(self, twitter_client):
+        """The quote is expanded for another tweet, or is in the batch itself."""
+        tweet, original = _rt_of_quote()
+        other = _make_tweet(item_id=7, author_id="200", referenced_tweets=[{"type": "quoted", "id": "555"}])
+        quoted = _make_tweet(item_id=555, text="Seen elsewhere", author_id="200")
+        tweets = self._timeline(twitter_client, [tweet, other], [original, quoted])
+        lookup = self._x_returns(twitter_client)
+        twitter_client.fill_missing_quotes(tweets)
+        lookup.assert_not_called()
+        assert tweets[0]["quoted_tweet"]["text"] == "Seen elsewhere"
+
+        tweet2, original2 = _rt_of_quote(rt_id=43, orig_id=998, quoted_id="556")
+        batch = self._timeline(twitter_client, [tweet2], [original2])
+        batch.append(dict(batch[0], item_id="556", text="In the batch", quoted_tweet=None,
+                          raw_data={"referenced_tweets": None}))
+        twitter_client.fill_missing_quotes(batch)
+        lookup.assert_not_called()
+        assert batch[0]["quoted_tweet"]["text"] == "In the batch"
+
+    def test_unresolved_author_keeps_the_text(self, twitter_client):
+        tweet, original = _rt_of_quote()
+        [t] = self._timeline(twitter_client, [tweet], [original])
+        self._x_returns(twitter_client, SimpleNamespace(
+            data=[_make_tweet(item_id=555, text="Still shown", author_id="300")]))
+        twitter_client.fill_missing_quotes([t])
+        assert t["quoted_tweet"]["text"] == "Still shown"
+        assert t["quoted_tweet"]["author_username"] == "unknown"
+
+    def test_failed_chunk_keeps_the_others(self, twitter_client):
+        tweets = []
+        for n in range(2):
+            tweet, original = _rt_of_quote(rt_id=40 + n, orig_id=900 + n, quoted_id=str(500 + n))
+            tweets += self._timeline(twitter_client, [tweet], [original])
+        twitter_client._with_retry = lambda call, what: call()
+        self._x_returns(
+            twitter_client,
+            SimpleNamespace(data=[_make_tweet(item_id=500, text="first", author_id="200")]),
+            requests.exceptions.HTTPError("X down"),
+        )
+        found = twitter_client._lookup_quote_previews(["500", "501"], chunk_size=1)
+        assert list(found) == ["500"]
+
+    def test_thread_fills_quotes_in_one_batch(self, twitter_client):
+        twitter_client.fetch_tweet = MagicMock(side_effect=[
+            {"item_id": "3", "raw_data": {"referenced_tweets": [{"type": "replied_to", "id": "2"}]}},
+            {"item_id": "2", "raw_data": {"referenced_tweets": None}},
+        ])
+        twitter_client.fill_missing_quotes = MagicMock()
+        tweets = twitter_client.fetch_thread("3")
+        assert all(c.kwargs == {"fill_quotes": False} for c in twitter_client.fetch_tweet.call_args_list)
+        twitter_client.fill_missing_quotes.assert_called_once_with(tweets)

@@ -339,6 +339,12 @@ class DailyCurator:
             logger.info("No tweets remaining after keyword blocklist")
             return []
 
+        # Quotes X leaves out (retweets of quote tweets), only for what is
+        # left to score: each lookup is billed
+        self.twitter.fill_missing_quotes(
+            [t for t in tweets_for_filtering if (t.get("content_type") or "tweet") == "tweet"]
+        )
+
         # Step 1f: Per-item nearest voted neighbours (RAG)
         neighbors: dict[str, list[dict]] = {}
         if self.rag_enabled and self.embedding_manager and self.embedding_manager.enabled:
