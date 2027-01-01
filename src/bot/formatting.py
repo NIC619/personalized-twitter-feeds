@@ -351,17 +351,29 @@ class FormattingMixin:
         block = render(raw)
         if limit is None or len(block) <= limit:
             return block
-        # Escaping and the ┃ prefixes only grow the text: shrink the raw
-        # length in proportion to the overflow until it fits.
-        n = len(raw)
-        for _ in range(8):
-            n = max(0, int(n * limit / len(block)) - 1)
-            if n < MIN_QUOTE_CHARS:
-                return ""
-            block = render(self._clip(raw, n))
-            if len(block) <= limit:
-                return block
-        return ""
+        # The longest prefix that fits, by bisection: escaping is uneven, so
+        # the rendered length can't be predicted from the raw one. It must
+        # keep at least MIN_QUOTE_CHARS of text (counted after the clip's
+        # rstrip), or the quote is left out.
+        def fits(n: int) -> Optional[str]:
+            clipped = self._clip(raw, n)
+            if len(clipped.removesuffix("…")) < MIN_QUOTE_CHARS:
+                return None
+            block = render(clipped)
+            return block if len(block) <= limit else None
+
+        best = fits(MIN_QUOTE_CHARS)
+        if best is None:
+            return ""
+        lo, hi = MIN_QUOTE_CHARS, len(raw) - 1  # the whole text did not fit
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            block = fits(mid)
+            if block is None:
+                hi = mid - 1
+            else:
+                lo, best = mid, block
+        return best
 
     def _render_text_clipped(self, tweet: dict, limit: int) -> str:
         """``_render_text`` of the tweet with its raw text clipped so the
