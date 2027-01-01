@@ -44,6 +44,10 @@ from src.webhook_server import redirect_url
 logger = logging.getLogger(__name__)
 
 
+# Shorter than this, a clipped quote is dropped instead
+MIN_QUOTE_CHARS = 200
+
+
 class FormattingMixin:
     def _format_item_message(self, item: dict) -> str:
         """Format any item (tweet, article, forwarded post, note) for Telegram."""
@@ -288,8 +292,9 @@ class FormattingMixin:
         cards + ``tail``, kept within Telegram's message limit.
 
         When the full rendering would not fit, the parent preview shrinks
-        to its header line, then the quoted block is dropped, then the
-        tweet's own text is clipped; link cards only use what is left.
+        to its header line, then the quoted block is shortened to what is
+        left (dropped if that is too little to read), then the tweet's own
+        text is clipped; link cards only use what is left.
         """
         budget = TELEGRAM_MESSAGE_LIMIT - len(head) - len(tail)
         body = self._article_block(tweet) or self._render_text(tweet)
@@ -299,7 +304,7 @@ class FormattingMixin:
         for parts in (
             (reply_full, body, quoted),
             (reply_head, body, quoted),
-            (reply_head, body, ""),
+            (reply_head, body, self._quoted_block(tweet, budget - len(reply_head) - len(body))),
         ):
             if sum(len(p) for p in parts) <= budget:
                 break
@@ -328,15 +333,35 @@ class FormattingMixin:
             block += f"{preview}\n"
         return block
 
-    def _quoted_block(self, tweet: dict) -> str:
-        """The quoted tweet as a ``┃``-prefixed block under the text, else empty."""
+    def _quoted_block(self, tweet: dict, limit: Optional[int] = None) -> str:
+        """The quoted tweet as a ``┃``-prefixed block under the text, else
+        empty. With ``limit``, its text is clipped (with "…") so the block
+        fits; empty if fewer than ``MIN_QUOTE_CHARS`` of it would remain."""
         quoted = tweet.get("quoted_tweet")
         if not quoted:
             return ""
         qt_author = self._escape_html(quoted["author_username"])
-        qt_lines = self._escape_html(quoted["text"]).split("\n")
-        qt_block = "\n".join(f"┃ {line}" for line in qt_lines)
-        return f"\n\n┃ <b>@{qt_author}:</b>\n{qt_block}"
+        raw = quoted.get("text") or ""
+
+        def render(text: str) -> str:
+            lines = self._escape_html(text).split("\n")
+            body = "\n".join(f"┃ {line}" for line in lines)
+            return f"\n\n┃ <b>@{qt_author}:</b>\n{body}"
+
+        block = render(raw)
+        if limit is None or len(block) <= limit:
+            return block
+        # Escaping and the ┃ prefixes only grow the text: shrink the raw
+        # length in proportion to the overflow until it fits.
+        n = len(raw)
+        for _ in range(8):
+            n = max(0, int(n * limit / len(block)) - 1)
+            if n < MIN_QUOTE_CHARS:
+                return ""
+            block = render(self._clip(raw, n))
+            if len(block) <= limit:
+                return block
+        return ""
 
     def _render_text_clipped(self, tweet: dict, limit: int) -> str:
         """``_render_text`` of the tweet with its raw text clipped so the

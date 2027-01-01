@@ -2049,8 +2049,18 @@ class TestReplyBudget:
         t["quoted_tweet"] = {"author_username": "q", "text": "quoted " * 30, "item_id": "9"}
         msg = bot._format_tweet_message(t)
         assert len(msg) <= 4096
-        assert "┃ <b>@q:</b>" not in msg
+        assert "┃ <b>@q:</b>" not in msg  # too little room left to be worth showing
         assert "r" * 3900 in msg
+
+    def test_long_quote_is_shortened_not_dropped(self, bot, sample_tweet):
+        t = dict(sample_tweet, text="own post & more\n" * 140)  # ~2300 chars
+        t["quoted_tweet"] = {"author_username": "KimonSh", "text": "line <of> quote\n" * 200, "item_id": "9"}
+        msg = bot._format_tweet_message(t, position=(3, 20))
+        assert len(msg) <= 4096
+        assert "┃ <b>@KimonSh:</b>" in msg and "┃ line &lt;of&gt; quote" in msg
+        assert "…" in msg
+        assert msg.count("own post &amp; more") == 140  # the post itself stays whole
+        assert "❤️" in msg
 
     def test_oversized_text_is_clipped_last(self, bot, sample_tweet):
         t = _reply_tweet(sample_tweet)
