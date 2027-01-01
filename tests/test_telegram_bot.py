@@ -2049,8 +2049,30 @@ class TestReplyBudget:
         t["quoted_tweet"] = {"author_username": "q", "text": "quoted " * 30, "item_id": "9"}
         msg = bot._format_tweet_message(t)
         assert len(msg) <= 4096
-        assert "┃ <b>@q:</b>" not in msg
+        assert "┃ <b>@q:</b>" not in msg  # too little room left to be worth showing
         assert "r" * 3900 in msg
+
+    def test_uneven_escaping_still_finds_a_fitting_clip(self, bot):
+        t = {"quoted_tweet": {"author_username": "q", "text": "a" * 300 + "&" * 300, "item_id": "9"}}
+        block = bot._quoted_block(t, 400)
+        assert block and len(block) <= 400 and "a" * 300 in block
+
+    def test_exactly_the_floor_fits(self, bot):
+        from src.bot.formatting import MIN_QUOTE_CHARS
+        t = {"quoted_tweet": {"author_username": "q", "text": "b" * 1000, "item_id": "9"}}
+        exact = len(bot._quoted_block({"quoted_tweet": dict(t["quoted_tweet"], text="b" * MIN_QUOTE_CHARS + "…")}))
+        assert bot._quoted_block(t, exact).split("┃ ")[-1] == "b" * MIN_QUOTE_CHARS + "…"
+        assert bot._quoted_block(t, exact - 1) == ""
+
+    def test_long_quote_is_shortened_not_dropped(self, bot, sample_tweet):
+        t = dict(sample_tweet, text="own post & more\n" * 140)  # ~2300 chars
+        t["quoted_tweet"] = {"author_username": "KimonSh", "text": "line <of> quote\n" * 200, "item_id": "9"}
+        msg = bot._format_tweet_message(t, position=(3, 20))
+        assert len(msg) <= 4096
+        assert "┃ <b>@KimonSh:</b>" in msg and "┃ line &lt;of&gt; quote" in msg
+        assert "…" in msg
+        assert msg.count("own post &amp; more") == 140  # the post itself stays whole
+        assert "❤️" in msg
 
     def test_oversized_text_is_clipped_last(self, bot, sample_tweet):
         t = _reply_tweet(sample_tweet)
